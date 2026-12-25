@@ -211,3 +211,34 @@ func (a *Arbitrator) Reset() {
 	clear(a.states)
 	a.mu.Unlock()
 }
+
+// HasDebouncePending reports whether any evaluation in evals is currently waiting
+// on a hub-disconnect debounce timer before promoting back to RunStandalone.
+func HasDebouncePending(evals []Evaluation) bool {
+	for _, ev := range evals {
+		if ev.DebouncePending {
+			return true
+		}
+	}
+	return false
+}
+
+// ManagerHook returns a callback compatible with bridge.ManagerConfig.Arbitrate.
+// Whenever bridge.Manager pushes a hub status update, disconnect, or idle suspend,
+// the hook reads current standalone network configs from getConfigs, evaluates them
+// against hub, passes the resulting decisions to apply, and returns whether any
+// network has a pending disconnect debounce so Manager schedules one bounded re-check.
+// Inputs: getConfigs returns the app's configured EasyTier networks; apply acts on evaluations.
+// Returns: a callback returning true when at least one network is debouncing hub disconnect.
+func (a *Arbitrator) ManagerHook(getConfigs func() []NetworkConfig, apply func([]Evaluation)) func(*bridge.Status) bool {
+	return func(hub *bridge.Status) bool {
+		if a == nil || getConfigs == nil {
+			return false
+		}
+		evals := a.Evaluate(getConfigs(), hub)
+		if apply != nil {
+			apply(evals)
+		}
+		return HasDebouncePending(evals)
+	}
+}

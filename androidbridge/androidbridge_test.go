@@ -176,10 +176,38 @@ func TestKotlinTemplateParityAndNoTransitivePluginManifest(t *testing.T) {
 		IdentityExtraCallerNodeID,
 		IdentityExtraCallerCreatedAtMs,
 		"MAX_FUTURE_SKEW_MS",
+		"MIN_RECONCILE_INTERVAL_MS",
+		"force: Boolean = false",
+		"SystemClock.elapsedRealtime",
+		"cachedRecord",
+		"invalidateCache",
 		"onConverged",
 	} {
 		if !strings.Contains(idKt, required) {
 			t.Fatalf("MyGoIdentityProvider.kt missing expected symbol/token %q", required)
+		}
+	}
+
+	bridgeKtBytes, err := os.ReadFile(filepath.Join("android", "MyGoBridgeClient.kt"))
+	if err != nil {
+		t.Fatalf("read MyGoBridgeClient.kt: %v", err)
+	}
+	bridgeKt := string(bridgeKtBytes)
+	for _, required := range []string{
+		"DEFAULT_IDLE_UNBIND_DELAY_MS",
+		"attachLifecycle",
+		"detachLifecycle",
+		"autoIdleUnbind",
+		"wake()",
+		"ActivityLifecycleCallbacks",
+		"setKeepAliveInBackground",
+		"allowBackgroundWake",
+		"isHubInstalled",
+		"idleUnbindDelayMs",
+		"unbindService",
+	} {
+		if !strings.Contains(bridgeKt, required) {
+			t.Fatalf("MyGoBridgeClient.kt missing expected symbol/token %q", required)
 		}
 	}
 }
@@ -342,7 +370,9 @@ func TestToInterfaceSnapshotsWithNetaddrFiltering(t *testing.T) {
 	}
 }
 
-type stubNativeProvider struct{}
+type stubNativeProvider struct {
+	closedBridge int
+}
 
 func (stubNativeProvider) SelfAndroidID() (string, error) { return "aid-1234", nil }
 func (stubNativeProvider) QuerySiblingIdentities(context.Context) ([]PeerIdentity, error) {
@@ -350,15 +380,21 @@ func (stubNativeProvider) QuerySiblingIdentities(context.Context) ([]PeerIdentit
 }
 func (stubNativeProvider) OpenBridgeFD(context.Context) (int, error) { return -1, ErrInvalidFD }
 func (stubNativeProvider) LinkSnapshots() ([]LinkSnapshot, error)    { return nil, nil }
+func (s *stubNativeProvider) CloseBridge()                           { s.closedBridge++ }
 
 func TestRegisterNativeProviderAndInvalidFD(t *testing.T) {
 	if len(OfficialPackages()) < 4 {
 		t.Fatal("expected official sibling packages list")
 	}
-	RegisterNativeProvider(stubNativeProvider{}, filepath.Join(t.TempDir(), "state"), BridgeServicePackage)
+	stub := &stubNativeProvider{}
+	RegisterNativeProvider(stub, filepath.Join(t.TempDir(), "state"), BridgeServicePackage)
 	defer RegisterNativeProvider(nil, "", "")
 	if CurrentProvider() == nil {
 		t.Fatal("expected non-nil CurrentProvider")
+	}
+	IdleSuspendHook()()
+	if stub.closedBridge != 1 {
+		t.Fatalf("expected IdleSuspendHook to invoke BridgeIdleSuspender.CloseBridge once, got %d", stub.closedBridge)
 	}
 	if _, err := ConnFromFD(-1, "bad"); err == nil {
 		t.Fatal("expected error for negative FD")

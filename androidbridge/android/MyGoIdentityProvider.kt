@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import org.json.JSONObject
 import java.io.File
@@ -77,6 +78,7 @@ object MyGoIdentityConsensus {
     const val EXTRA_CALLER_NODE_ID = "caller_node_id"
     const val EXTRA_CALLER_CREATED_AT_MS = "caller_created_at_ms"
     const val MAX_FUTURE_SKEW_MS = 5L * 60L * 1000L
+    const val MIN_RECONCILE_INTERVAL_MS = 10L * 60L * 1000L
     const val FILE_NAME = "mygo_node_id.json"
     private const val DOMAIN_SEPARATOR = "mygo/node-id/v1"
 
@@ -88,6 +90,9 @@ object MyGoIdentityConsensus {
     )
 
     private val lock = Any()
+    private var cachedRecord: Record? = null
+    private var hasReconciled: Boolean = false
+    private var lastReconcileElapsedMs: Long = 0L
 
     /**
      * Optional listener invoked outside internal locks whenever this app's local
@@ -95,6 +100,15 @@ object MyGoIdentityConsensus {
      */
     @Volatile
     var onConverged: ((newNodeId: String) -> Unit)? = null
+
+    /** Clears the in-memory consensus cache and reconciliation cooldown. */
+    fun invalidateCache() {
+        synchronized(lock) {
+            cachedRecord = null
+            hasReconciled = false
+            lastReconcileElapsedMs = 0L
+        }
+    }
 
     /** Reads this device's Settings.Secure.ANDROID_ID normalized to lowercase. */
     fun selfAndroidId(context: Context): String {
@@ -109,7 +123,11 @@ object MyGoIdentityConsensus {
         val aid = selfAndroidId(context)
         if (aid.isEmpty()) return null
         return synchronized(lock) {
-            readLocalValidLocked(context, aid)
+            val cached = cachedRecord
+            if (cached != null && cached.selfAndroidId == aid) {
+                return@synchronized cached
+            }
+            readLocalValidLocked(context, aid)?.also { cachedRecord = it }
         }
     }
 
@@ -161,6 +179,7 @@ object MyGoIdentityConsensus {
             if (existing == null || existing != local) {
                 persistAtomicLocked(context, local)
             }
+            cachedRecord = local
             local
         }
 
@@ -172,14 +191,26 @@ object MyGoIdentityConsensus {
      * Resolves and persists this phone's canonical 16-hex NodeID via bidirectional
      * Earliest-Timestamp-Wins consensus across local state and dynamically
      * discovered, certificate-verified official MyGo sibling providers.
+     *
+     * To avoid repeated PackageManager and ContentResolver work on Binder calls or
+     * rapid Activity transitions, successful reconciliations are cached in memory
+     * for MIN_RECONCILE_INTERVAL_MS (10 minutes) unless force is true or ANDROID_ID changes.
      */
-    fun resolve(context: Context): Record {
+    @JvmOverloads
+    fun resolve(context: Context, force: Boolean = false): Record {
         val aid = selfAndroidId(context)
         require(aid.isNotEmpty()) { "ANDROID_ID unavailable" }
 
-        // Read initial local state under lock, then release before cross-process IPC
-        // to avoid AB-BA Binder deadlocks when two sibling apps resolve concurrently.
-        val initial = synchronized(lock) {
+        // Fast path: reuse in-memory consensus record within MIN_RECONCILE_INTERVAL_MS
+        // unless force=true or ANDROID_ID changed (e.g. backup restore).
+        val initial: Record? = synchronized(lock) {
+            val cached = cachedRecord
+            if (!force && hasReconciled && cached != null && cached.selfAndroidId == aid) {
+                val elapsed = SystemClock.elapsedRealtime() - lastReconcileElapsedMs
+                if (elapsed in 0L until MIN_RECONCILE_INTERVAL_MS) {
+                    return cached
+                }
+            }
             readLocalValidLocked(context, aid)
         }
 
@@ -216,6 +247,9 @@ object MyGoIdentityConsensus {
             if (current != null && current.nodeId != resolved.nodeId) {
                 notifyNodeId = resolved.nodeId
             }
+            cachedRecord = resolved
+            hasReconciled = true
+            lastReconcileElapsedMs = SystemClock.elapsedRealtime()
             resolved
         }
 

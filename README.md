@@ -28,10 +28,11 @@ It gives MyGo desktop and mobile applications a single deterministic `4x4` **Nod
 ### App Network Assistant Bridging (`mygo-netbridge/v1`)
 - **Zero-secret local IPC (`bridge`)**: Connects to an installed **EasyTier MyGo** App Network Assistant over `bridge.sock` on desktop or `BridgeService` Binder `Os.socketpair(AF_UNIX, SOCK_STREAM)` file descriptors on Android — strictly isolated from administrative `ctl.sock` with zero exposure of `network_secret`, raw TOML configs, or `tailscaled.state`.
 - **Android dual-dataplane (Clash coexistence)**: Works seamlessly over both Android system `VpnService` (`android_vpn`) and pure-userspace non-VPN hub mode (`android_userspace`) using stream-hijacked SOCKS5 TCP (`CONNECT`), portless in-band length-prefixed RFC 1928 UDP (`UDP ASSOCIATE`), and inbound virtual port forwarding (`listen.accept`) with zero `127.0.0.1` TCP ports.
-- **Service discovery & standby wake leases**: Registers session-scoped local service metadata (`RegisterServiceSession`) for authenticated cross-network peer discovery and holds battery-safe keep-awake leases (`AcquireLease`) that auto-release on socket EOF or Binder death.
+- **Role-aware zero-polling coordinator (`bridge.Manager`)**: Coordinates a single `OpWatch` stream with `BackgroundSuspend` (default for client-role apps, auto-unbinding after `15s` idle grace so Android `Easytier-MyGo` enters `StateStandby` and Android Cached-App Freezer freezes idle apps) and `BackgroundPassiveInbound` (for server-role apps that close `OpWatch` with zero idle `AcquireLease` while keeping `ServiceRegistration` and userspace-only `ListenInbound` on `epoll_wait`), holding hub wake leases strictly during `AcquireActivity` references.
 
-### Duplicate-Mesh Arbitration & On-Demand Cores
-- **Automatic P2P deduplication (`arbitrator`, `netkey`)**: Matches app-configured EasyTier networks against `bridge.NetworkStatus.PublicNetID` using non-reversible `netkey.EasyTierKey(name, secret).PublicID()` digests — returning `DelegatedToHub` to pause duplicate standalone engines while the assistant covers the network, and `RunStandalone` after a 3-second disconnect debounce.
+### Unified Peer Discovery, Dynamic Ports & Duplicate-Mesh Arbitration
+- **Dynamic OS-allocated ports & unified Channel 1 + Channel 2 discovery (`endpoints`, `peerdisc`)**: `endpoints.ListenDynamicTCP` eliminates hardcoded sibling app port tables by binding an optional preferred/legacy port and falling back automatically to an OS-allocated ephemeral port. `peerdisc` encodes `(service, 16-hex NodeID, dynamic port)` into EasyTier's 32-byte hostname budget (`FormatMeshHostname` `<svc>-<16hex>-<4hexport>`), builds O(N) deduplicated `Peers` and per-network `ByNetwork` snapshots across Channel 1 (App Network Assistant) and Channel 2 (standalone `no_tun` EasyTier), and resolves `NodeID`s on demand (`ResolveQuery{Refresh: true}` + bounded cached probing, zero background tickers).
+- **Automatic P2P deduplication (`arbitrator`, `netkey`)**: Matches app-configured EasyTier networks against `bridge.NetworkStatus.PublicNetID` using non-reversible `netkey.EasyTierKey(name, secret).PublicID()` digests — returning `DelegatedToHub` to pause duplicate standalone engines while the assistant covers the network, and `RunStandalone` after a 3-second disconnect debounce (`Arbitrator.ManagerHook`).
 - **Shared verified EasyTier core cache (`etcores`)**: Downloads official pinned EasyTier desktop archives (`v2.7.2`) strictly on caller demand, verifies SHA-256 checksums, and installs `easytier-core` and `easytier-cli` atomically into a shared per-user directory so multiple desktop apps never download redundant copies.
 
 ### Proxy-Clean Discovery, 3-Tier Probing & Overlay Dialing
@@ -44,7 +45,7 @@ It gives MyGo desktop and mobile applications a single deterministic `4x4` **Nod
 Add `MyGo-Network` to your Go module (requires **Go 1.27.5+**):
 
 ```sh
-go get github.com/YuanZhe-99/MyGo-Network@v0.1.0
+go get github.com/YuanZhe-99/MyGo-Network@v0.2.0
 ```
 
 Compute this device's `4x4` `NodeID`, attach to an active App Network Assistant if installed, and dial an overlay or direct endpoint safely:
@@ -92,9 +93,10 @@ For full step-by-step workflows, see the **[User Guide](doc/en-us/user-guide.md)
 |---|---|
 | `nodeid` | `4x4` 64-bit `NodeID` derivation, formatting, Android provider hook, and `ParseTarget` |
 | `netkey` | `mygo-same-net` membership keys and non-reversible `PublicID()` arbitration digests |
-| `bridge` | `mygo-netbridge/v1` NDJSON IPC client & peer-credential-checked server, SOCKS5/inbound streams |
+| `bridge` | `mygo-netbridge/v1` NDJSON IPC client & peer-credential-checked server, role-aware `Manager`, SOCKS5/inbound streams |
+| `peerdisc` | Unified Channel 1 + Channel 2 `NodeID` peer discovery, dynamic-port mesh hostnames (`FormatMeshHostname`), on-demand cached resolution |
 | `netaddr` | Proxy TUN, cellular CGNAT, Fake-IP, virtual bridge & Fusion sentinel filtering + MagicDNS lookup |
-| `endpoints` | 3-tier candidate ranking (`TierLocalManual`, `TierPeerManual`, `TierAuto`) and `ProbeParallel` |
+| `endpoints` | Dynamic OS-allocated TCP binding (`ListenDynamicTCP`), 3-tier ranking (`TierLocalManual`, `TierPeerManual`, `TierAuto`), `ProbeParallel` |
 | `dialer` | Fake-IP-blocking, MagicDNS-aware TCP (`DialContext`) & UDP (`DialUDP`) direct/SOCKS5 dialer |
 | `arbitrator` | 3-second debounced standalone-vs-assistant EasyTier mesh deduplication |
 | `etcores` | On-demand SHA-256-verified official EasyTier (`v2.7.2`) archive downloader and shared cache |

@@ -45,6 +45,13 @@ const (
 	IdentityExtraCallerCreatedAtMs = "caller_created_at_ms"
 	// IdentityMaxFutureSkew bounds how far ahead of local wall-clock time a sibling's reported creation timestamp may be.
 	IdentityMaxFutureSkew = 5 * time.Minute
+	// IdentityMinReconcileInterval is the cooldown enforced between Android cross-APK
+	// NodeID consensus sweeps so Binder calls and rapid Activity transitions reuse the
+	// in-memory cached consensus record instead of repeatedly querying PackageManager.
+	IdentityMinReconcileInterval = 10 * time.Minute
+	// DefaultIdleUnbindDelay is the default background idle grace period before Android's
+	// MyGoBridgeClient automatically unbinds BridgeService (matching bridge.DefaultIdleGrace).
+	DefaultIdleUnbindDelay = 15 * time.Second
 	// IdentityFileName is the local per-app NodeID consensus cache file stored in filesDir.
 	IdentityFileName = "mygo_node_id.json"
 )
@@ -336,6 +343,26 @@ type NativeProvider interface {
 	OpenBridgeFD(ctx context.Context) (int, error)
 	// LinkSnapshots returns active Android ConnectivityManager link properties.
 	LinkSnapshots() ([]LinkSnapshot, error)
+}
+
+// BridgeIdleSuspender is an optional interface a NativeProvider may implement
+// to unbind Android's Easytier-MyGo BridgeService (calling MyGoBridgeClient.close())
+// whenever bridge.Manager enters idle suspend.
+type BridgeIdleSuspender interface {
+	// CloseBridge unbinds the active Android BridgeService ServiceConnection.
+	CloseBridge()
+}
+
+// IdleSuspendHook returns a callback compatible with bridge.ManagerConfig.OnIdleSuspend
+// that invokes BridgeIdleSuspender.CloseBridge when the registered NativeProvider
+// implements it, allowing Easytier-MyGo to enter StateStandby and Android's Cached-App
+// Freezer to freeze idle backgrounded apps.
+func IdleSuspendHook() func() {
+	return func() {
+		if s, ok := CurrentProvider().(BridgeIdleSuspender); ok && s != nil {
+			s.CloseBridge()
+		}
+	}
 }
 
 var (

@@ -76,6 +76,15 @@ type Handler interface {
 	OnDisconnect(connID string)
 }
 
+// RefreshResolver is an optional interface a Handler may implement to handle
+// OpResolve requests with ResolveQuery.Refresh set separately from cached Resolve calls.
+// Notes: When a Handler does not implement RefreshResolver, Server passes the full
+// ResolveQuery (including Refresh) directly to Handler.Resolve.
+type RefreshResolver interface {
+	// ResolveRefresh executes an on-demand identity refresh sweep before resolving q.
+	ResolveRefresh(ctx context.Context, caller Caller, q ResolveQuery) ([]PeerRecord, error)
+}
+
 // ListenOptions configures a desktop AF_UNIX bridge listener secured via MyGo-Helper/localipc.
 type ListenOptions struct {
 	Path        string
@@ -258,8 +267,12 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn, caller Caller) {
 				return
 			}
 			_ = conn.SetDeadline(time.Time{})
-			tc := &trackingConn{Conn: newBufferedConn(conn, reader)}
-			if err := s.handler.HandleListenAccept(connCtx, caller, connID, *req.Listen, tc); err != nil && !tc.wrote.Load() {
+			listenCtx, cancelListen := context.WithCancel(connCtx)
+			tc := newListenTrackingConn(conn, reader, cancelListen)
+			err := s.handler.HandleListenAccept(listenCtx, caller, connID, *req.Listen, tc)
+			tc.stopWatcher()
+			cancelListen()
+			if err != nil && !tc.wrote.Load() && connCtx.Err() == nil {
 				_ = writeResponse(conn, errorResponse(err))
 			}
 			return
@@ -313,7 +326,19 @@ func (s *Server) dispatchControl(ctx context.Context, caller Caller, connID stri
 		if req.Resolve != nil {
 			q = *req.Resolve
 		}
-		peers, err := s.handler.Resolve(ctx, caller, q)
+		var (
+			peers []PeerRecord
+			err   error
+		)
+		if q.Refresh {
+			if rr, ok := s.handler.(RefreshResolver); ok {
+				peers, err = rr.ResolveRefresh(ctx, caller, q)
+			} else {
+				peers, err = s.handler.Resolve(ctx, caller, q)
+			}
+		} else {
+			peers, err = s.handler.Resolve(ctx, caller, q)
+		}
 		if err != nil {
 			return errorResponse(err)
 		}
@@ -472,14 +497,70 @@ func (c *bufferedConn) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
-// trackingConn records whether any response bytes have been written on a hijacked connection.
+// trackingConn monitors a hijacked OpListenAccept connection for premature client
+// disconnect (cancelling listenCtx so idle-suspended or crashed clients never leak
+// server-side accept waiters) and records once response bytes begin flowing.
 type trackingConn struct {
 	net.Conn
-	wrote atomic.Bool
+	wrote       atomic.Bool
+	stopping    atomic.Bool
+	stopOnce    sync.Once
+	watcherDone chan struct{}
+	prefix      []byte
 }
 
-// Write forwards p to the underlying connection and records that output has started.
+// newListenTrackingConn drains any already-buffered bytes from br and starts a
+// lightweight EOF watcher that cancels cancelListen if the client disconnects
+// before WriteForwardAck starts writing.
+func newListenTrackingConn(conn net.Conn, br *bufio.Reader, cancelListen context.CancelFunc) *trackingConn {
+	var prefix []byte
+	if br != nil && br.Buffered() > 0 {
+		prefix = make([]byte, br.Buffered())
+		_, _ = io.ReadFull(br, prefix)
+	}
+	tc := &trackingConn{
+		Conn:        conn,
+		watcherDone: make(chan struct{}),
+		prefix:      prefix,
+	}
+	go func() {
+		defer close(tc.watcherDone)
+		var b [1]byte
+		n, err := conn.Read(b[:])
+		if n > 0 {
+			tc.prefix = append(tc.prefix, b[:n]...)
+		}
+		if err != nil && !tc.stopping.Load() {
+			cancelListen()
+		}
+	}()
+	return tc
+}
+
+// stopWatcher interrupts and joins the pre-ack EOF watcher before stream I/O begins.
+func (t *trackingConn) stopWatcher() {
+	t.stopOnce.Do(func() {
+		t.stopping.Store(true)
+		_ = t.Conn.SetReadDeadline(time.Now())
+		<-t.watcherDone
+		_ = t.Conn.SetReadDeadline(time.Time{})
+	})
+}
+
+// Read stops the pre-ack EOF watcher, drains any buffered prefix bytes, and reads conn.
+func (t *trackingConn) Read(p []byte) (int, error) {
+	t.stopWatcher()
+	if len(t.prefix) > 0 {
+		n := copy(p, t.prefix)
+		t.prefix = t.prefix[n:]
+		return n, nil
+	}
+	return t.Conn.Read(p)
+}
+
+// Write stops the pre-ack EOF watcher, marks output started, and writes p to conn.
 func (t *trackingConn) Write(p []byte) (int, error) {
+	t.stopWatcher()
 	if len(p) > 0 {
 		t.wrote.Store(true)
 	}

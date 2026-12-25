@@ -64,7 +64,7 @@ On Android 8.0+, `Settings.Secure.ANDROID_ID` is scoped per APK signing certific
    - On startup, `androidbridge.ResolveIdentity` and `MyGoIdentityConsensus` read `<filesDir>/mygo_node_id.json` (`{node_id, self_android_id, created_at_ms}`). If `self_android_id` does not match the current device's `ANDROID_ID` (for example after restoring a cloud backup onto a new phone), the stale file is discarded immediately; also exclude `mygo_node_id.json` from Android Auto Backup (`android:fullBackupContent` / `dataExtractionRules`).
    - When querying a sibling provider (`ContentProvider.call("get_node_id", null, extras)`), the caller attaches its current valid local record (`caller_node_id`, `caller_created_at_ms`) in `extras`. The receiving `MyGoIdentityProvider` reads (or derives and persists) its own local record, ignores any remote timestamp beyond `now + 5min` (`IdentityMaxFutureSkew`), adopts and atomically persists the earlier record bound to **its own** `self_android_id` if the caller is earlier, notifies the optional `MyGoIdentityConsensus.onConverged` listener when its local `NodeID` changes, and returns the winning `(node_id, created_at_ms)` in the reply `Bundle`.
    - If no sibling app has initialized an ID yet, the first installed MyGo app derives `HMAC-SHA256("mygo/node-id/v1", "android\x00" + lower(self_android_id))[:8]`, records `created_at_ms`, and becomes the seed that later sibling installs inherit automatically.
-   - Register the provider hook during Android startup via `nodeid.RegisterAndroidProvider(...)` before calling `nodeid.LocalNodeID()`.
+   - Register the provider hook during Android startup via `nodeid.RegisterAndroidProvider(...)` before calling `nodeid.LocalNodeID()`. `MyGoIdentityConsensus.resolve(context, force = false)` caches the converged record in memory with a 10-minute cooldown (`MIN_RECONCILE_INTERVAL_MS`) so Binder transactions and Activity lifecycle changes do not re-query `PackageManager` or `ContentResolver` repeatedly.
 
 ### 2.3 Legacy 9-digit host ID compatibility and in-place record promotion
 
@@ -82,7 +82,11 @@ When **EasyTier MyGo** runs with **App Network Assistant** enabled, supported ap
 - **Android (`BridgeService` + `Os.socketpair`, dual-dataplane)**: On Android, register the Binder `Os.socketpair(AF_UNIX, SOCK_STREAM)` dialer with `bridge.RegisterPlatformDialer`. Binding `com.yuanzhe.easytiermygo.BridgeService` with `BIND_AUTO_CREATE` wakes `Easytier-MyGo` headlessly (`HostImpl.startHeadless`), validates all active signers on the caller APK against the official MyGo SHA-256 allowlist, exempts the hub from Android 12+ cached-app freezing while bound, and supports **both** Android dataplanes with zero `127.0.0.1` ports:
   - **Mode A (`DataplaneAndroidVPN`)**: `MyGoVpnService` owns `tun0` (routing official sibling packages by default and reporting `Status.CallerRouted = true`). Outbound sockets can dial virtual IPs directly through the kernel or via `OpenSOCKS5`.
   - **Mode B (`DataplaneAndroidUserspace`, Clash / third-party VPN coexistence)**: When Clash, Sing-box, or another VPN holds Android's single `VpnService` slot (`onRevoke`), or when the user enables **No-system-VPN coexistence mode** in `Easytier-MyGo`, `Easytier-MyGo` keeps `libeasytier_ffi.so`, `tsnet`, and `netmux` alive on an in-memory gVisor `UserspaceStack`. Outbound TCP (`CONNECT`) and UDP (`UDP ASSOCIATE` with in-band length-prefixed RFC 1928 frames) tunnel through `client.OpenSOCKS5`, while inbound virtual connections to ports registered via `RegisterServiceSession` arrive over `client.ListenInbound`.
-- **Standby wake leases (`AcquireLease`)**: Hold a wake lease only while awaiting unsolicited inbound sessions in the background (for example wireless device-wake standby or an active remote-desktop session). Closing the connection or process crash releases the lease automatically on socket EOF / Binder death so phones return to zero-idle `StateStandby`.
+- **Role-aware lifecycle manager (`bridge.Manager`) & zero-polling power saving**: Instead of polling `Status`/`Peers` or holding 24/7 wake leases, attach `bridge.NewManager` with one of two role-aware `BackgroundPolicy` modes:
+  - **`bridge.BackgroundSuspend`** *(default for client-role apps)*: Runs a single `OpWatch` stream only while foregrounded or holding an active activity lease (`AcquireActivity`). After `IdleGrace` (`15s`) in the background with zero active leases, automatically closes `OpWatch`, `ServiceRegistration`, and `ListenInbound`, notifies `Arbitrate(nil)`, and calls `OnIdleSuspend` (on Android, `androidbridge.IdleSuspendHook()` / `MyGoBridgeClient.close()` -> `unbindService`) so `Easytier-MyGo` enters zero-power `StateStandby` and Android's Cached-App Freezer freezes the idle app at 0% CPU.
+  - **`bridge.BackgroundPassiveInbound`** *(for server-role apps accepting unsolicited background inbound connections)*: After `IdleGrace` (`15s`) in the background with zero active leases, **closes `OpWatch`** (stopping hub peer/detail snapshots while UI is hidden) and holds **no idle hub `AcquireLease`**, while keeping `ServiceRegistration` (and `ListenInbound` only when `Dataplane` requires userspace forwarding, such as `DataplaneAndroidUserspace`) open on zero-timer `epoll_wait`.
+  - **Strict on-demand activity leases (`AcquireActivity`)**: Acquire a reference-counted activity lease solely during active sessions or transfers; `bridge.Manager` holds `Client.AcquireLease` strictly while `activeRefs > 0` and releases it immediately at `0`.
+- **Dynamic OS-allocated ports & unified Channel 1 + Channel 2 discovery (`endpoints.ListenDynamicTCP`, `peerdisc`)**: Avoid hardcoded sibling app port tables by binding via `endpoints.ListenDynamicTCP(host, preferredPort)` (falling back automatically to an OS-allocated ephemeral port when `preferredPort` is `0` or occupied). Publish the actual dynamic port in `bridge.ServiceRegistration` and compact 32-byte Channel 2 hostnames via `peerdisc.FormatMeshHostname(service, nodeIDHex, actualPort)` (`<svc>-<16hex>-<4hexport>`), then use `peerdisc.Engine` for O(N) passive `BuildSnapshot` (`Peers` + per-network `ByNetwork`) and strictly on-demand `Refresh` / `ResolveNodeID` (`ResolveQuery{Refresh: true}` + bounded cached probing, zero background tickers, skipped when `Suspended`).
 
 ```go
 package netsetup
@@ -152,7 +156,8 @@ func ConnectAssistant(ctx context.Context) error {
 		}()
 	}
 
-	// Resolve a target NodeID across all connected EasyTier and Tailscale networks:
+	// Resolve a target NodeID across all connected EasyTier and Tailscale networks
+	// (Refresh: true triggers an immediate bounded hub sweep if not yet cached):
 	targetID, err := nodeid.Parse("e4a9 1c08 7b3d 2f10")
 	if err != nil {
 		return err
@@ -160,6 +165,7 @@ func ConnectAssistant(ctx context.Context) error {
 	peers, err := client.Resolve(ctx, bridge.ResolveQuery{
 		NodeID:  targetID,
 		Service: "companion-rpc",
+		Refresh: true,
 	})
 	if err == nil && len(peers) > 0 {
 		_ = peers[0].ScopedDomain // e.g. "desktop.office.mygo.internal"

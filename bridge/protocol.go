@@ -178,6 +178,8 @@ type PeerRecord struct {
 	NodeIDFormatted  string                `json:"node_id_formatted,omitempty"`
 	ComputerID       string                `json:"computer_id,omitempty"`
 	DisplayName      string                `json:"display_name,omitempty"`
+	Hostname         string                `json:"hostname,omitempty"`
+	Platform         string                `json:"platform,omitempty"`
 	SameHostVerified bool                  `json:"same_host_verified"`
 	IPv4s            []string              `json:"ipv4s,omitempty"`
 	IPv6s            []string              `json:"ipv6s,omitempty"`
@@ -189,6 +191,8 @@ type PeerRecord struct {
 }
 
 // ResolveQuery filters peer records by NodeID, Service, Meta key/value, PublicNetID, or Host.
+// When Refresh is true, the hub runs an immediate bounded on-demand identity sweep across
+// unverified online peers if the requested target is not yet cached.
 type ResolveQuery struct {
 	NodeID      nodeid.NodeID `json:"node_id,omitempty"`
 	Service     string        `json:"service,omitempty"`
@@ -196,6 +200,7 @@ type ResolveQuery struct {
 	MetaValue   string        `json:"meta_value,omitempty"`
 	PublicNetID string        `json:"public_net_id,omitempty"`
 	Host        string        `json:"host,omitempty"`
+	Refresh     bool          `json:"refresh,omitempty"`
 }
 
 // ListenRequest subscribes a hijacked connection to accept one inbound virtual

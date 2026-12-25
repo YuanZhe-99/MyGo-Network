@@ -64,7 +64,7 @@ func InitIdentityAndParseInput(userInput string) error {
    - 应用启动时，`androidbridge.ResolveIdentity` 与 `MyGoIdentityConsensus` 读取本地 `<filesDir>/mygo_node_id.json`（记录 `{node_id, self_android_id, created_at_ms}`）。若 `self_android_id` 与当前手机的 `ANDROID_ID` 不一致（例如通过云备份恢复到了新手机上），立即自动作废旧缓存；同时应在 Android 备份规则（`android:fullBackupContent` / `dataExtractionRules`）中排除 `mygo_node_id.json`。
    - 调用兄弟 Provider（`ContentProvider.call("get_node_id", null, extras)`）时，调用方会在 `extras` 中附带自身当前有效的本地记录（`caller_node_id`、`caller_created_at_ms`）。接收侧 `MyGoIdentityProvider` 读取（或即时派生并持久化）自身记录，忽略超过 `now + 5min`（`IdentityMaxFutureSkew`）的远未来时间戳；若调用方时间戳更早，则将胜出记录绑定至**接收方自身**的 `self_android_id` 原子落盘，并在本机 `NodeID` 变更时触发可选的 `MyGoIdentityConsensus.onConverged` 回调，最后在应答 `Bundle` 中返回胜出的 `(node_id, created_at_ms)`。
    - 若本应用是该手机上安装的第一个 MyGo 应用，则由 `HMAC-SHA256("mygo/node-id/v1", "android\x00" + lower(self_android_id))[:8]` 生成初始 `node_id` 与时间戳，后续安装的任何兄弟应用都会自动继承同一 `NodeID`。
-   - Android 启动初始化阶段先通过 `nodeid.RegisterAndroidProvider(...)` 注入共识结果，随后业务层调用 `nodeid.LocalNodeID()` 即可与桌面端保持完全统一的代码路径。
+   - Android 启动初始化阶段先通过 `nodeid.RegisterAndroidProvider(...)` 注入共识结果，随后业务层调用 `nodeid.LocalNodeID()` 即可与桌面端保持完全统一的代码路径。`MyGoIdentityConsensus.resolve(context, force = false)` 在内存中缓存收敛结果并施加 10 分钟冷却期（`MIN_RECONCILE_INTERVAL_MS`），避免 Binder 事务与 Activity 生命周期切换反复扫描 `PackageManager` 与 `ContentResolver`。
 
 ### 2.3 旧版 9 位数字主机 ID 隐藏兼容与控制端原地自动升级
 
@@ -82,7 +82,11 @@ func InitIdentityAndParseInput(userInput string) error {
 - **Android 端（`BridgeService` + `Os.socketpair` 双数据面完整版）**：在 Android 初始化时通过 `bridge.RegisterPlatformDialer` 注册 Binder `Os.socketpair(AF_UNIX, SOCK_STREAM)` 拨号器。以 `BIND_AUTO_CREATE` 绑定 `com.yuanzhe.easytiermygo.BridgeService` 可在后台无界面拉起 `Easytier-MyGo`（`HostImpl.startHeadless`）、校验调用方 APK 当前全部活跃签名证书是否在官方 MyGo SHA-256 白名单内、在绑定期间自动豁免 Android 12+ 后台进程冻结器（Cached-App Freezer），并在**零本地 `127.0.0.1` 端口暴露**的前提下同时支持两种数据面：
   - **模式 A（`DataplaneAndroidVPN`）**：`MyGoVpnService` 持有系统 `tun0`（默认将官方同系列应用纳入路由并上报 `Status.CallerRouted = true`），外出连接可直接通过系统内核路由或 `OpenSOCKS5` 访问虚拟网。
   - **模式 B（`DataplaneAndroidUserspace`，与 Clash 等第三方 VPN 100% 共存）**：当 Clash、Sing-box 等应用抢占系统唯一 `VpnService` 触发 `onRevoke()`，或用户在 `Easytier-MyGo` 中开启**无系统 VPN 协同模式**时，`Easytier-MyGo` 保持 `libeasytier_ffi.so`、`tsnet` 与 `netmux` 在纯用户态内存 gVisor `UserspaceStack` 上持续运行。业务应用的外出 TCP（`CONNECT`）与 UDP（`UDP ASSOCIATE` 流内长度前缀 RFC 1928 帧）全部经由 `client.OpenSOCKS5` 穿透，而通过 `RegisterServiceSession` 登记的本机监听端口则直接通过 `client.ListenInbound` 接收远端入站虚拟连接。
-- **按需待机唤醒保活租约（`AcquireLease`）**：仅当应用退入后台仍需随时响应远端主动入站连接时（如无线设备唤醒待命或正在维持远程桌面会话），才调用 `AcquireLease` 阻止手机进入 `StateStandby` 休眠；连接关闭或应用进程意外退出时，套接字 EOF / Binder `linkToDeath` 会立即自动释放租约，绝不额外漏电。
+- **角色感知零轮询生命周期管理（`bridge.Manager`）与极致省电**：避免周期轮询 `Status`/`Peers` 或常驻 24/7 唤醒租约，按应用角色选用 `bridge.NewManager` 的两种 `BackgroundPolicy` 策略：
+  - **`bridge.BackgroundSuspend`** *（客户端角色应用默认）*：仅在前台或持有活跃活动租约（`AcquireActivity`）期间维持单条 `OpWatch` 流。退至后台且活跃活动计数为 0 满 `IdleGrace`（`15s`）后，自动关闭 `OpWatch`、`ServiceRegistration` 与 `ListenInbound`，触发 `Arbitrate(nil)` 并调用 `OnIdleSuspend`（Android 上调用 `androidbridge.IdleSuspendHook()` / `MyGoBridgeClient.close()` 执行 `unbindService`），使 `Easytier-MyGo` 顺利进入零功耗 `StateStandby` 且 Android 缓存应用冻结器以 0% CPU 冻结闲置应用。
+  - **`bridge.BackgroundPassiveInbound`** *（需要在后台响应远端主动拨入的服务端角色应用）*：退至后台且无活跃活动满 `IdleGrace`（`15s`）后**关闭 `OpWatch`**（界面隐藏期间停止助手推送节点/详情快照）且**不持有空闲 `AcquireLease`**，仅以零定时器 `epoll_wait` 保留 `ServiceRegistration`（以及仅在用户态数据面如 `DataplaneAndroidUserspace` 才需要的 `ListenInbound`）。
+  - **严格按需活动租约（`AcquireActivity`）**：仅在活跃会话或传输进行期间申请引用计数活动租约；`bridge.Manager` 严格仅在 `activeRefs > 0` 期间向助手持有 `Client.AcquireLease`，归零时立即释放。
+- **操作系统动态端口与统一通道 1 + 通道 2 发现（`endpoints.ListenDynamicTCP`、`peerdisc`）**：使用 `endpoints.ListenDynamicTCP(host, preferredPort)` 彻底告别硬编码兄弟应用端口表（当 `preferredPort` 为 `0` 或被占用时自动回退至操作系统分配空闲端口）。在 `bridge.ServiceRegistration` 与 32 字节紧凑通道 2 网格主机名 `peerdisc.FormatMeshHostname(service, nodeIDHex, actualPort)`（`<svc>-<16hex>-<4hexport>`）中同时通告实际动态端口，并通过 `peerdisc.Engine` 获得 O(N) 纯内存快照 `BuildSnapshot`（含 `Peers` 与按网络分组的 `ByNetwork`）及严格按需的 `Refresh` / `ResolveNodeID` 解析（`ResolveQuery{Refresh: true}` + 有界缓存探测，零后台定时器，`Suspended` 时完全跳过探测）。
 
 ```go
 package netsetup
@@ -152,7 +156,8 @@ func ConnectAssistant(ctx context.Context) error {
 		}()
 	}
 
-	// Resolve a target NodeID across all connected EasyTier and Tailscale networks:
+	// Resolve a target NodeID across all connected EasyTier and Tailscale networks
+	// (Refresh: true triggers an immediate bounded hub sweep if not yet cached):
 	targetID, err := nodeid.Parse("e4a9 1c08 7b3d 2f10")
 	if err != nil {
 		return err
@@ -160,6 +165,7 @@ func ConnectAssistant(ctx context.Context) error {
 	peers, err := client.Resolve(ctx, bridge.ResolveQuery{
 		NodeID:  targetID,
 		Service: "companion-rpc",
+		Refresh: true,
 	})
 	if err == nil && len(peers) > 0 {
 		_ = peers[0].ScopedDomain // e.g. "desktop.office.mygo.internal"

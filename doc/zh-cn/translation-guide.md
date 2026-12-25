@@ -46,6 +46,12 @@ Go 包名、类型、函数与常量标识符（`NodeID`、`PublicNetID`、`Dele
 | in-place promotion (legacy 9-digit ID) | 原地自动升级（旧版 9 位兼容 ID） |
 | three-tier endpoint selection | 三层地址选路 |
 | cross-tier / intra-tier grace window | 跨层 / 同层优先等待窗口 |
+| background suspend policy (`BackgroundSuspend`) | 后台空闲挂起策略（`BackgroundSuspend`） |
+| passive inbound policy (`BackgroundPassiveInbound`) | 后台被动监听策略（`BackgroundPassiveInbound`） |
+| on-demand activity lease (`AcquireActivity`) | 按需活动唤醒租约（`AcquireActivity`） |
+| dynamic OS-allocated TCP port (`ListenDynamicTCP`) | 操作系统动态分配 TCP 端口（`ListenDynamicTCP`） |
+| mesh hostname encoding (`FormatMeshHostname`) | 网格主机名动态端口编码（`FormatMeshHostname`） |
+| unified peer discovery (`peerdisc`) | 统一节点发现与解析（`peerdisc`） |
 
 ## 6. 审校清单
 

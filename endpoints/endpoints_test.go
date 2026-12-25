@@ -3,6 +3,8 @@ package endpoints
 import (
 	"context"
 	"errors"
+	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -177,5 +179,60 @@ func TestProbeParallelFatalAndMismatch(t *testing.T) {
 	}
 	if len(out.Mismatched) != 1 || out.Mismatched[0] != "bad-pin:443" {
 		t.Fatalf("expected bad-pin in Mismatched, got %+v", out.Mismatched)
+	}
+}
+
+func TestListenDynamicTCP(t *testing.T) {
+	// 1. preferredPort == 0 allocates a free OS port.
+	ln0, p0, err := ListenDynamicTCP("127.0.0.1", 0)
+	if err != nil {
+		t.Fatalf("ListenDynamicTCP(0) failed: %v", err)
+	}
+	defer ln0.Close()
+	if p0 == 0 {
+		t.Fatal("expected non-zero dynamically allocated port")
+	}
+
+	// 2. Occupied preferredPort automatically falls back to a different OS-allocated port.
+	lnFallback, pFallback, err := ListenDynamicTCP("127.0.0.1", int(p0))
+	if err != nil {
+		t.Fatalf("ListenDynamicTCP(occupied %d) failed: %v", p0, err)
+	}
+	defer lnFallback.Close()
+	if pFallback == 0 || pFallback == p0 {
+		t.Fatalf("expected distinct fallback port when %d is occupied, got %d", p0, pFallback)
+	}
+
+	// 3. Free preferredPort is bound directly when available.
+	lnTmp, freePort, err := ListenDynamicTCP("127.0.0.1", 0)
+	if err != nil {
+		t.Fatalf("ListenDynamicTCP probe free port failed: %v", err)
+	}
+	_ = lnTmp.Close()
+
+	lnPref, pPref, err := ListenDynamicTCP("127.0.0.1", int(freePort))
+	if err != nil {
+		t.Fatalf("ListenDynamicTCP(preferred %d) failed: %v", freePort, err)
+	}
+	defer lnPref.Close()
+	if pPref != freePort {
+		// Rare race if another process grabbed freePort simultaneously: still must be non-zero.
+		if pPref == 0 {
+			t.Fatalf("expected non-zero port, got %d", pPref)
+		}
+	}
+	// Verify listener actually accepts TCP connections on its reported port.
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(pPref))), time.Second)
+	if err != nil {
+		t.Fatalf("dial dynamic listener port %d failed: %v", pPref, err)
+	}
+	_ = conn.Close()
+
+	// 4. Invalid port values return an error.
+	if _, _, err := ListenDynamicTCP("127.0.0.1", -1); err == nil {
+		t.Fatal("expected error for negative preferredPort")
+	}
+	if _, _, err := ListenDynamicTCP("127.0.0.1", 70000); err == nil {
+		t.Fatal("expected error for out-of-range preferredPort")
 	}
 }
