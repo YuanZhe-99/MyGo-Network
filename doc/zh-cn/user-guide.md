@@ -7,15 +7,15 @@
 在基于 **Go 1.27.5+** 的模块中引入 `MyGo-Network`：
 
 ```sh
-go get github.com/YuanZhe-99/MyGo-Network@v0.2.0
+go get github.com/YuanZhe-99/MyGo-Network@v0.2.1
 ```
 
 根据应用的通信定位选择对应的接入形态：
 
 | 接入形态 | 使用的代码包 | 适用场景 |
 |---|---|---|
-| **对等（P2P）应用** | `nodeid`、`bridge`、`peerdisc`、`netkey`、`arbitrator`、`etcores`（桌面端）、`netaddr`、`endpoints`、`dialer`、`androidbridge`（Android） | 设备之间需要双向发起和接收对等连接，且在未安装 App 组网助手的机器上提供应用内置或按需下载的免权限 `no_tun` EasyTier 组网能力 |
-| **纯客户端应用** | `nodeid`（可选）、`bridge`、`peerdisc`（可选）、`netaddr`、`endpoints`、`dialer`、`androidbridge`（Android） | 主要通过 IP 或 HTTPS URL 连接用户自建服务器或 NAS，同时希望在本机运行 EasyTier MyGo 时自动获得零配置的 Tailscale 与 EasyTier 内网直达能力 |
+| **对等（P2P）应用** | `nodeid`、`bridge`、`peerdisc`、`landisc`、`netkey`、`arbitrator`、`etcores`（桌面端）、`netaddr`、`endpoints`、`dialer`、`androidbridge`（Android） | 设备之间需要双向发起和接收对等连接，且在未安装 App 组网助手的机器上提供应用内置或按需下载的免权限 `no_tun` EasyTier 组网能力 |
+| **纯客户端应用** | `nodeid`（可选）、`bridge`、`peerdisc`（可选）、`landisc`（可选）、`netaddr`、`endpoints`、`dialer`、`androidbridge`（Android） | 主要通过 IP 或 HTTPS URL 连接用户自建服务器或 NAS，同时可选获得零配置的局域网 mDNS、Tailscale 与 EasyTier 内网直达能力 |
 
 ## 2. 节点身份与单输入框目标解析（`nodeid`）
 
@@ -62,7 +62,7 @@ func InspectLocalAndRemoteTarget(rawInput string) error {
 `bridge.NewDefaultClient()` 会优先使用已注册的平台专属拨号器（Android Binder `Os.socketpair`），随后按序尝试桌面端 Unix 套接字（先连接特权助手的 `bridge.SystemSocketPath()`，再回退当前用户守护进程的 `bridge.UserSocketPath()`）。若本机未安装 EasyTier MyGo 或已关闭 App 组网助手，`client.Status(ctx)` 会立即返回 `bridge.ErrUnavailable`，应用可零延迟继续使用独立组网或直连模式。
 
 - **角色感知零轮询协调器（`bridge.Manager`）**：优先使用 `bridge.NewManager` 包装 `bridge.Client`，彻底替代定时轮询 `Status`/`Peers`。客户端角色应用默认采用 `BackgroundSuspend`，退至后台无活跃活动 15 秒后关闭所有助手连接并触发 `OnIdleSuspend`（Android 上自动 `unbindService`）；需要响应远端主动拨入的服务端角色应用采用 `BackgroundPassiveInbound`，退至后台后关闭 `OpWatch` 且不持有空闲租约，仅以零定时器 `epoll_wait` 保持 `ServiceRegistration`（及用户态所需的 `ListenInbound`）。仅在活跃会话或传输期间调用 `mgr.AcquireActivity(reason)` 持有唤醒租约。
-- **动态端口与统一通道 1 + 通道 2 节点发现（`endpoints.ListenDynamicTCP`、`peerdisc`）**：使用 `endpoints.ListenDynamicTCP(host, preferredPort)` 分配无冲突操作系统 TCP 端口，通过 `peerdisc.FormatMeshHostname(service, nodeIDHex, port)` 编码进 32 字节通道 2 网格主机名，并借助 `peerdisc.Engine`（`BuildSnapshot`、`Refresh` 与带 `ResolveQuery{Refresh: true}` 的 `ResolveNodeID`）获得按网络分组的去重节点列表与按需缓存解析。
+- **动态端口与统一三通道节点发现（`endpoints.ListenDynamicTCP`、`landisc`、`peerdisc`）**：使用 `endpoints.ListenDynamicTCP(host, preferredPort)` 分配无冲突操作系统 TCP 端口，通过 `peerdisc.FormatMeshHostname(service, nodeIDHex, port)` 编码进 32 字节通道 2 网格主机名，经由 `peerdisc.Config{EnableLAN: true}` 与 `Engine.SetLocalAdvertisement` 开启零自定义端口的通道 3 局域网 mDNS（`_mygo._tcp.local.`，`SetSuspended(true)` 时发送 `TTL=0` 离线告别报文并自动销毁 `:5353` 套接字），并借助 `peerdisc.Engine`（`BuildSnapshot`、`Refresh`、`ResolveNodeID`）获得按网络分组的去重节点列表（含 `"lan"`）与并行 `<450ms` 按需解析。
 - **底层会话原语**：需要自定义编排时仍可直接调用 `client.Status`、`client.Watch`、`client.Resolve`、`client.RegisterServiceSession` 与 `client.AcquireLease`；关闭返回的 `*bridge.Session` 或进程退出时均会在套接字 EOF 自动回收资源。
 
 ## 4. 自建 EasyTier 去重仲裁与按需内核缓存（`arbitrator` 与 `etcores`）

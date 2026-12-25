@@ -52,6 +52,9 @@ Write clear, natural technical prose aimed at external developers rather than wo
 | dynamic OS-allocated TCP port (`ListenDynamicTCP`) | 操作系统动态分配 TCP 端口（`ListenDynamicTCP`） |
 | mesh hostname encoding (`FormatMeshHostname`) | 网格主机名动态端口编码（`FormatMeshHostname`） |
 | unified peer discovery (`peerdisc`) | 统一节点发现与解析（`peerdisc`） |
+| LAN mDNS / DNS-SD service discovery (`landisc`) | 局域网 mDNS / DNS-SD 服务发现（`landisc`） |
+| Channel 3 LAN discovery (`ChannelLAN`) | 通道 3 局域网发现（`ChannelLAN`） |
+| mDNS goodbye packet (`TTL=0`) | mDNS 离线告别报文（`TTL=0`） |
 
 ## 6. Review checklist
 

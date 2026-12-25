@@ -1,7 +1,8 @@
 // Package peerdisc provides unified, domain-neutral Channel 1 (App Network
-// Assistant EasyTier/Tailscale) and Channel 2 (standalone no_tun EasyTier)
-// NodeID peer discovery, dynamic-port mesh hostname encoding/parsing, and
-// battery-safe on-demand peer resolution with zero fixed app port tables.
+// Assistant EasyTier/Tailscale), Channel 2 (standalone no_tun EasyTier), and
+// Channel 3 (zero-custom-port LAN mDNS / DNS-SD via landisc) NodeID peer
+// discovery, dynamic-port mesh hostname encoding/parsing, and battery-safe
+// on-demand peer resolution with zero fixed app port tables.
 package peerdisc
 
 import (

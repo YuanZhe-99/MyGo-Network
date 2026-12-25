@@ -13,6 +13,7 @@ import (
 
 	"github.com/YuanZhe-99/MyGo-Network/bridge"
 	"github.com/YuanZhe-99/MyGo-Network/dialer"
+	"github.com/YuanZhe-99/MyGo-Network/landisc"
 	"github.com/YuanZhe-99/MyGo-Network/netaddr"
 	"github.com/YuanZhe-99/MyGo-Network/nodeid"
 )
@@ -39,6 +40,13 @@ const (
 	ChannelBridge Channel = "bridge"
 	// ChannelStandalone denotes Channel 2: the app's built-in no_tun EasyTier network.
 	ChannelStandalone Channel = "standalone"
+	// ChannelLAN denotes Channel 3: zero-custom-port local LAN mDNS/DNS-SD discovery (_mygo._tcp.local.).
+	ChannelLAN Channel = "lan"
+
+	// LANNetworkID is the synthetic network ID used for Channel 3 LAN peers in Snapshot.ByNetwork.
+	LANNetworkID = "lan"
+	// LANNetworkName is the human-readable network label used for Channel 3 LAN peers.
+	LANNetworkName = "LAN"
 )
 
 // StandalonePeer describes one online peer reported by an app's built-in Channel 2
@@ -57,12 +65,14 @@ type StandalonePeer struct {
 	Ports       []uint16 `json:"ports,omitempty"`
 }
 
-// Input supplies the latest Channel 1 (bridge) and Channel 2 (standalone) peer inputs
-// for pure in-memory Snapshot construction, on-demand Refresh, or ResolveNodeID.
+// Input supplies the latest Channel 1 (bridge), Channel 2 (standalone), and
+// optional explicit Channel 3 (LAN) peer inputs for pure in-memory Snapshot
+// construction, on-demand Refresh, or ResolveNodeID.
 type Input struct {
 	HubStatus       *bridge.Status
 	BridgePeers     []bridge.PeerRecord
 	StandalonePeers []StandalonePeer
+	LANPeers        []landisc.Peer
 }
 
 // ProbedIdentity carries peer identity and service metadata returned by an app's
@@ -80,9 +90,11 @@ type ProbedIdentity struct {
 
 // Config configures a domain-neutral peerdisc.Engine.
 type Config struct {
-	// Service is the logical bridge service name this app discovers (e.g. "media-peer",
+	// Service is the logical bridge/LAN service name this app discovers (e.g. "media-peer",
 	// "remote-desktop", "phone-companion").
 	Service string
+	// AppID is the optional application identifier advertised in Channel 3 LAN mDNS TXT records.
+	AppID string
 	// ServiceAliases lists optional short mesh hostname service prefixes associated with
 	// Service (for example []string{"af"} alongside Service "phone-companion").
 	// FormatMeshHostname's sanitized <=8-char prefix of Service is matched automatically.
@@ -92,6 +104,19 @@ type Config struct {
 	// BridgeClient is the default App Network Assistant client used for SOCKS5 proxy
 	// probing and ResolveNodeID fallback when no explicit client argument is passed.
 	BridgeClient *bridge.Client
+	// EnableLAN enables Channel 3 LAN mDNS/DNS-SD discovery (_mygo._tcp.local.) using a
+	// managed landisc.Service configured from LANConfig (when LANService is nil).
+	EnableLAN bool
+	// LANService optionally injects an externally managed *landisc.Service (automatically
+	// enabling Channel 3 LAN discovery even when EnableLAN is false).
+	LANService *landisc.Service
+	// LANConfig optionally customizes the managed *landisc.Service constructed when
+	// EnableLAN is true and LANService is nil.
+	LANConfig *landisc.Config
+	// FilterLANPeer optionally filters Channel 3 landisc.Peer entries during passive
+	// discovery Snapshot and Refresh (e.g. checking peer.Meta["kind"]). Just like
+	// FilterService, it NEVER discards an explicitly targeted NodeID in ResolveNodeID.
+	FilterLANPeer func(landisc.Peer) bool
 	// DefaultPorts lists optional fallback/legacy ports for peers that do not advertise a
 	// dynamic port via bridge.ServiceRegistration or FormatMeshHostname.
 	DefaultPorts []uint16
@@ -143,7 +168,7 @@ type DiscoveredEndpoint struct {
 }
 
 // DiscoveredPeer is a deduplicated peer record ready for Network/Devices UI rendering
-// across Channel 1 (EasyTier MyGo) and Channel 2 (built-in EasyTier) networks.
+// across Channel 1 (EasyTier MyGo), Channel 2 (built-in EasyTier), and Channel 3 (LAN mDNS).
 type DiscoveredPeer struct {
 	NodeID           nodeid.NodeID                `json:"node_id,omitempty"`
 	NodeIDFormatted  string                       `json:"node_id_formatted,omitempty"`
@@ -195,8 +220,8 @@ type probeCacheEntry struct {
 	expiresAt time.Time
 }
 
-// Engine unifies passive and strictly on-demand Channel 1 + Channel 2 peer discovery
-// and NodeID resolution with zero background goroutine tickers and zero hardcoded app port tables.
+// Engine unifies passive and strictly on-demand Channel 1 + Channel 2 + Channel 3 (LAN mDNS)
+// peer discovery and NodeID resolution with zero background goroutine tickers and zero hardcoded app port tables.
 type Engine struct {
 	cfg            Config
 	posTTL         time.Duration
@@ -205,6 +230,8 @@ type Engine struct {
 	probeTimeout   time.Duration
 	now            func() time.Time
 	serviceTokens  map[string]struct{}
+	lan            *landisc.Service
+	ownLAN         bool
 
 	suspended atomic.Bool
 
@@ -214,7 +241,7 @@ type Engine struct {
 }
 
 // New constructs a peerdisc Engine with battery-safe defaults and zero background goroutines.
-// Inputs: cfg configuring service matching, optional fallback ports, hostname parsing, and probing.
+// Inputs: cfg configuring service matching, optional Channel 3 LAN mDNS, fallback ports, hostname parsing, and probing.
 // Returns: an initialized *Engine.
 func New(cfg Config) *Engine {
 	posTTL := cfg.PositiveCacheTTL
@@ -238,6 +265,7 @@ func New(cfg Config) *Engine {
 		nowFn = time.Now
 	}
 	cfg.Service = strings.TrimSpace(cfg.Service)
+	cfg.AppID = strings.TrimSpace(cfg.AppID)
 	serviceTokens := map[string]struct{}{}
 	addToken := func(raw string) {
 		if t := strings.ToLower(strings.TrimSpace(raw)); t != "" {
@@ -254,6 +282,31 @@ func New(cfg Config) *Engine {
 		addToken(a)
 	}
 
+	var lanSvc *landisc.Service
+	ownLAN := false
+	if cfg.LANService != nil {
+		lanSvc = cfg.LANService
+	} else if cfg.EnableLAN || cfg.LANConfig != nil {
+		var lCfg landisc.Config
+		if cfg.LANConfig != nil {
+			lCfg = *cfg.LANConfig
+		}
+		if strings.TrimSpace(lCfg.Service) == "" {
+			lCfg.Service = cfg.Service
+		}
+		if strings.TrimSpace(lCfg.AppID) == "" {
+			lCfg.AppID = cfg.AppID
+		}
+		if lCfg.SelfNodeID == nil {
+			lCfg.SelfNodeID = cfg.SelfNodeID
+		}
+		if lCfg.Now == nil {
+			lCfg.Now = nowFn
+		}
+		lanSvc = landisc.New(lCfg)
+		ownLAN = true
+	}
+
 	return &Engine{
 		cfg:            cfg,
 		posTTL:         posTTL,
@@ -262,27 +315,93 @@ func New(cfg Config) *Engine {
 		probeTimeout:   probeTO,
 		now:            nowFn,
 		serviceTokens:  serviceTokens,
+		lan:            lanSvc,
+		ownLAN:         ownLAN,
 		probeCache:     map[string]probeCacheEntry{},
 		lastSnap:       Snapshot{ByNetwork: map[string][]DiscoveredPeer{}},
 	}
 }
 
-// SetSuspended toggles background idle suspension (e.g. from bridge.Manager OnIdleSuspend/OnWake).
-// While suspended, active ProbeEndpoint dials in Refresh and ResolveNodeID are skipped completely.
-func (e *Engine) SetSuspended(suspended bool) {
-	e.suspended.Store(suspended)
+// LANService returns the underlying Channel 3 *landisc.Service when LAN discovery is enabled, or nil.
+func (e *Engine) LANService() *landisc.Service {
+	return e.lan
 }
 
-// IsSuspended reports whether active on-demand probing is currently suspended.
+// SetLocalAdvertisement configures or updates this device's Channel 3 LAN mDNS
+// advertisement (_mygo._tcp.local.) with the actual dynamic TCP port. Passing port == 0
+// stops advertising (emitting a TTL=0 goodbye packet and closing the UDP responder socket).
+// When LAN discovery is disabled (LANService == nil), this method is a no-op returning nil.
+// Notes: Advertising automatically pauses on SetSuspended(true) and resumes on SetSuspended(false).
+func (e *Engine) SetLocalAdvertisement(port uint16, displayName, platform string, meta map[string]string) error {
+	if e.lan == nil {
+		return nil
+	}
+	if port == 0 {
+		return e.lan.SetAdvertising(nil)
+	}
+	id := e.selfNodeID()
+	if id.IsZero() {
+		localID, err := nodeid.LocalNodeID()
+		if err != nil {
+			return err
+		}
+		id = localID
+	}
+	if id.IsZero() {
+		return nodeid.ErrZeroNodeID
+	}
+	return e.lan.SetAdvertising(&landisc.Advertisement{
+		NodeID:      id,
+		Service:     e.cfg.Service,
+		AppID:       e.cfg.AppID,
+		DisplayName: displayName,
+		Platform:    platform,
+		Port:        port,
+		Meta:        meta,
+	})
+}
+
+// StopLocalAdvertisement stops Channel 3 LAN mDNS advertising immediately, sending
+// a 1-shot TTL=0 goodbye packet and closing the UDP responder socket.
+func (e *Engine) StopLocalAdvertisement() error {
+	if e.lan == nil {
+		return nil
+	}
+	return e.lan.StopResponder()
+}
+
+// Close releases any Engine-owned Channel 3 landisc.Service (sending a TTL=0 goodbye
+// and closing its UDP socket). Externally injected LANService instances are not closed.
+func (e *Engine) Close() error {
+	if e.lan != nil && e.ownLAN {
+		return e.lan.Close()
+	}
+	return nil
+}
+
+// SetSuspended toggles background idle suspension (e.g. from bridge.Manager OnIdleSuspend/OnWake).
+// While suspended, active ProbeEndpoint dials, Channel 3 LAN queries, and Channel 3 LAN
+// mDNS responder sockets are paused completely (tearing down the UDP :5353 socket with a TTL=0 goodbye).
+func (e *Engine) SetSuspended(suspended bool) {
+	e.suspended.Store(suspended)
+	if e.lan != nil {
+		_ = e.lan.SetSuspended(suspended)
+	}
+}
+
+// IsSuspended reports whether active on-demand probing and LAN discovery are currently suspended.
 func (e *Engine) IsSuspended() bool {
 	return e.suspended.Load()
 }
 
-// InvalidateCache clears all cached positive and negative ProbeEndpoint outcomes.
+// InvalidateCache clears all cached positive/negative ProbeEndpoint outcomes and Channel 3 LAN peers.
 func (e *Engine) InvalidateCache() {
 	e.mu.Lock()
 	clear(e.probeCache)
 	e.mu.Unlock()
+	if e.lan != nil {
+		e.lan.ClearCache()
+	}
 }
 
 // LastSnapshot returns a defensive copy of the most recently built Snapshot.
@@ -292,11 +411,12 @@ func (e *Engine) LastSnapshot() Snapshot {
 	return cloneSnapshot(e.lastSnap)
 }
 
-// BuildSnapshot constructs a deduplicated Channel 1 + Channel 2 discovery Snapshot purely
-// in memory in O(N) with zero network traffic, incorporating dynamic ports encoded via
-// FormatMeshHostname and any fresh positive probe cache entries.
-// Inputs: input carrying the latest bridge status/peers and standalone EasyTier peers.
-// Returns: Snapshot with deduplicated Peers and per-network ByNetwork views.
+// BuildSnapshot constructs a deduplicated Channel 1 + Channel 2 + Channel 3 (LAN mDNS)
+// discovery Snapshot purely in memory in O(N) with zero network traffic, incorporating
+// dynamic ports encoded via FormatMeshHostname, cached landisc peers, and any fresh
+// positive probe cache entries.
+// Inputs: input carrying the latest bridge status/peers, standalone EasyTier peers, and optional LAN peers.
+// Returns: Snapshot with deduplicated Peers and per-network ByNetwork views (including "lan").
 func (e *Engine) BuildSnapshot(input Input) Snapshot {
 	snap := e.buildSnapshotInternal(input, true)
 	e.mu.Lock()
@@ -305,30 +425,47 @@ func (e *Engine) BuildSnapshot(input Input) Snapshot {
 	return snap
 }
 
-// Refresh executes strictly on-demand active ProbeEndpoint checks across unverified
-// online Channel 1 and Channel 2 peers (respecting positive/negative TTL caches,
-// max concurrency 3, and per-probe 1.2s timeout) and returns the enriched Snapshot.
-// Notes: Skips all network probing immediately when Suspended is true or ProbeEndpoint is nil.
+// Refresh executes strictly on-demand active Channel 3 LAN mDNS queries (when enabled)
+// in parallel with ProbeEndpoint checks across unverified online Channel 1 and Channel 2
+// peers (respecting positive/negative TTL caches, max concurrency 3, and per-probe 1.2s
+// timeout), returning the enriched Snapshot.
+// Notes: Skips all network queries and probing immediately when Suspended is true.
 func (e *Engine) Refresh(ctx context.Context, input Input) Snapshot {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if e.cfg.ProbeEndpoint != nil && !e.IsSuspended() && ctx.Err() == nil {
-		tasks := e.collectRefreshProbeTasks(input)
-		if len(tasks) > 0 {
-			e.runProbeTasks(ctx, tasks, nodeid.NodeID{}, false)
+	if !e.IsSuspended() && ctx.Err() == nil {
+		var wg sync.WaitGroup
+		if e.lan != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = e.lan.Query(ctx, "")
+			}()
 		}
+		if e.cfg.ProbeEndpoint != nil {
+			tasks := e.collectRefreshProbeTasks(input)
+			if len(tasks) > 0 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					e.runProbeTasks(ctx, tasks, nodeid.NodeID{}, false)
+				}()
+			}
+		}
+		wg.Wait()
 	}
 	return e.BuildSnapshot(input)
 }
 
-// ResolveNodeID resolves a target 64-bit NodeID across Channel 1 and Channel 2 using the
-// ordered pipeline:
-//  1. Cached discovered peers (input + warm probe cache + last snapshot; FilterService never discards target)
-//  2. client.Resolve(ctx, ResolveQuery{NodeID: target, Service: cfg.Service, Refresh: true})
-//  3. Fallback client.Resolve(ctx, ResolveQuery{NodeID: target, Refresh: true})
-//  4. Mesh hostname match (including dynamic port decoded by ParseMeshHostname!) across Channel 1 & Channel 2 peers
-//  5. Bounded on-demand ProbeEndpoint sweep across online overlay peers using dynamic hostname ports, PortsForNodeID(target), or DefaultPorts
+// ResolveNodeID resolves a target 64-bit NodeID across Channel 1, Channel 2, and
+// Channel 3 (LAN mDNS) using the ordered pipeline:
+//  1. Cached discovered peers (input + warm LAN cache + probe cache + last snapshot; FilterService/FilterLANPeer never discard target)
+//  2. In parallel: Channel 3 landisc.QueryWithOptions (early-exiting on target match within 450ms) alongside:
+//     - client.Resolve(ctx, ResolveQuery{NodeID: target, Service: cfg.Service, Refresh: true})
+//     - Fallback client.Resolve(ctx, ResolveQuery{NodeID: target, Refresh: true})
+//     - Mesh hostname match (including dynamic port decoded by ParseMeshHostname) across Channel 1 & Channel 2 peers
+//  3. Bounded on-demand ProbeEndpoint sweep across online overlay peers if still unverified
 //
 // Inputs: ctx, target NodeID, optional bridge.Client (falls back to Config.BridgeClient), and current Input.
 // Returns: ranked, deduplicated ResolvedEndpoint slice, or ErrPeerNotFound / nodeid.ErrZeroNodeID.
@@ -427,6 +564,28 @@ func (e *Engine) ResolveNodeID(ctx context.Context, target nodeid.NodeID, client
 		return finalizeResolved(results), nil
 	}
 
+	// Launch Channel 3 LAN mDNS query in parallel with Channel 1/2 resolution so a
+	// same-LAN NodeID resolves to <lan_ip>:<dynamic_port> in <450ms even without a hub.
+	var (
+		lanDoneCh chan []landisc.Peer
+		cancelLAN context.CancelFunc
+	)
+	if e.lan != nil && !e.IsSuspended() && ctx.Err() == nil {
+		var lanCtx context.Context
+		lanCtx, cancelLAN = context.WithCancel(ctx)
+		defer cancelLAN()
+		lanDoneCh = make(chan []landisc.Peer, 1)
+		go func() {
+			peers, _ := e.lan.QueryWithOptions(lanCtx, landisc.QueryOptions{
+				TargetNodeID: target,
+				ServiceMatcher: func(svc string) bool {
+					return e.lanServiceMatches(svc)
+				},
+			})
+			lanDoneCh <- peers
+		}()
+	}
+
 	// Step 2: client.Resolve(ctx, ResolveQuery{NodeID: target, Service: cfg.Service, Refresh: true})
 	bridgeReachable := false
 	if client != nil && ctx.Err() == nil {
@@ -492,6 +651,27 @@ func (e *Engine) ResolveNodeID(ctx context.Context, target nodeid.NodeID, client
 					addResult(ep)
 				}
 			}
+		}
+	}
+
+	// Collect parallel Channel 3 LAN mDNS query results (waiting full window when
+	// Channel 1/2 had no verified hit, or a short 80ms grace when already verified).
+	if lanDoneCh != nil {
+		var lanPeers []landisc.Peer
+		if hasVerifiedResolved(results) {
+			grace := time.NewTimer(80 * time.Millisecond)
+			select {
+			case lanPeers = <-lanDoneCh:
+				grace.Stop()
+			case <-grace.C:
+				cancelLAN()
+				lanPeers = <-lanDoneCh
+			}
+		} else {
+			lanPeers = <-lanDoneCh
+		}
+		for _, ep := range e.resolvedFromLANPeers(lanPeers, target, selfIPs) {
+			addResult(ep)
 		}
 	}
 
@@ -936,6 +1116,62 @@ func (e *Engine) buildSnapshotInternal(input Input, applyFilter bool) Snapshot {
 			Endpoints:      eps,
 			Meta:           meta,
 			RTTMs:          rtt,
+		})
+	}
+
+	// Channel 3: LAN mDNS / DNS-SD peers from managed landisc.Service cache and Input.LANPeers.
+	var lanPeers []landisc.Peer
+	if e.lan != nil {
+		lanPeers = append(lanPeers, e.lan.Peers("")...)
+	}
+	if len(input.LANPeers) > 0 {
+		lanPeers = append(lanPeers, input.LANPeers...)
+	}
+	allowLoopback := e.lan != nil && e.lan.AllowLoopback()
+	for _, lp := range lanPeers {
+		if lp.NodeID.IsZero() || lp.Port == 0 {
+			continue
+		}
+		if !selfID.IsZero() && lp.NodeID == selfID {
+			continue
+		}
+		svcMatch := e.lanServiceMatches(lp.Service)
+		if applyFilter {
+			if e.cfg.Service != "" && !svcMatch {
+				continue
+			}
+			if e.cfg.FilterLANPeer != nil && !e.cfg.FilterLANPeer(lp) {
+				continue
+			}
+		}
+		ips := cleanLANPeerIPs(lp, selfIPs, allowLoopback)
+		if len(ips) == 0 {
+			continue
+		}
+		eps := make([]DiscoveredEndpoint, 0, len(ips))
+		for _, ip := range ips {
+			eps = append(eps, DiscoveredEndpoint{
+				Addr:        net.JoinHostPort(ip, strconv.Itoa(int(lp.Port))),
+				Host:        ip,
+				Port:        lp.Port,
+				Channel:     ChannelLAN,
+				NetworkID:   LANNetworkID,
+				NetworkName: LANNetworkName,
+				NetworkKind: "lan",
+				Direct:      true,
+				Verified:    svcMatch && lp.Port > 0,
+			})
+		}
+		mergePeer(DiscoveredPeer{
+			NodeID:         lp.NodeID,
+			DisplayName:    firstNonEmpty(lp.DisplayName, lp.Service),
+			Hostname:       strings.TrimSpace(lp.TargetHost),
+			Platform:       strings.TrimSpace(lp.Platform),
+			ServiceMatched: svcMatch,
+			Channels:       []Channel{ChannelLAN},
+			NetworkIDs:     []string{LANNetworkID},
+			Endpoints:      eps,
+			Meta:           cloneStringMap(lp.Meta),
 		})
 	}
 
@@ -1527,6 +1763,99 @@ func (e *Engine) resolvedFromStandalonePeer(sp StandalonePeer, target nodeid.Nod
 	return out
 }
 
+// resolvedFromLANPeers converts matching Channel 3 landisc.Peer entries into
+// ResolvedEndpoints for target, preferring peers matching Config.Service (or aliases)
+// and falling back to any-service entries on the same target NodeID when needed.
+func (e *Engine) resolvedFromLANPeers(peers []landisc.Peer, target nodeid.NodeID, selfIPs map[string]bool) []ResolvedEndpoint {
+	if len(peers) == 0 {
+		return nil
+	}
+	allowLoopback := e.lan != nil && e.lan.AllowLoopback()
+	var matched, fallback []ResolvedEndpoint
+	for _, lp := range peers {
+		if lp.NodeID != target || lp.Port == 0 {
+			continue
+		}
+		ips := cleanLANPeerIPs(lp, selfIPs, allowLoopback)
+		if len(ips) == 0 {
+			continue
+		}
+		svcMatch := e.lanServiceMatches(lp.Service)
+		src := "lan_mdns_any_service"
+		if svcMatch {
+			src = "lan_mdns"
+		}
+		for _, ip := range ips {
+			ep := ResolvedEndpoint{
+				Addr:        net.JoinHostPort(ip, strconv.Itoa(int(lp.Port))),
+				Host:        ip,
+				Port:        lp.Port,
+				Channel:     ChannelLAN,
+				NetworkID:   LANNetworkID,
+				NetworkName: LANNetworkName,
+				NodeID:      target,
+				DisplayName: firstNonEmpty(lp.DisplayName, lp.Service),
+				Platform:    lp.Platform,
+				Source:      src,
+				Verified:    svcMatch,
+				Meta:        cloneStringMap(lp.Meta),
+			}
+			if svcMatch {
+				matched = append(matched, ep)
+			} else {
+				fallback = append(fallback, ep)
+			}
+		}
+	}
+	if len(matched) > 0 {
+		return matched
+	}
+	return fallback
+}
+
+// lanServiceMatches reports whether a landisc.Peer service name matches this Engine's Service/ServiceAliases.
+func (e *Engine) lanServiceMatches(svc string) bool {
+	if len(e.serviceTokens) == 0 {
+		return true
+	}
+	clean := strings.ToLower(strings.TrimSpace(svc))
+	if clean == "" {
+		return false
+	}
+	if _, ok := e.serviceTokens[clean]; ok {
+		return true
+	}
+	if pref := sanitizeMeshServicePrefix(clean); pref != "" {
+		if _, ok := e.serviceTokens[pref]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanLANPeerIPs extracts valid, deduplicated LAN IPv4 addresses from lp.
+func cleanLANPeerIPs(lp landisc.Peer, selfIPs map[string]bool, allowLoopback bool) []string {
+	raw := lp.IPv4s
+	if len(raw) == 0 && strings.TrimSpace(lp.Host) != "" {
+		raw = []string{lp.Host}
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range raw {
+		ip := net.ParseIP(strings.TrimSpace(s))
+		if ip == nil || !landisc.IsValidLANIPv4(ip, allowLoopback) {
+			continue
+		}
+		norm := ip.To4().String()
+		if selfIPs[norm] || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out
+}
+
 // hostnameServiceMatches reports whether a parsed hostname service tag belongs to this Engine's Service.
 func (e *Engine) hostnameServiceMatches(parsedSvc string) bool {
 	if len(e.serviceTokens) == 0 {
@@ -1848,6 +2177,9 @@ func mergeDiscoveredPeer(dst *DiscoveredPeer, src DiscoveredPeer) {
 	if chanSet[ChannelStandalone] {
 		dst.Channels = append(dst.Channels, ChannelStandalone)
 	}
+	if chanSet[ChannelLAN] {
+		dst.Channels = append(dst.Channels, ChannelLAN)
+	}
 
 	dst.NetworkIDs = dedupStrings(append(dst.NetworkIDs, src.NetworkIDs...))
 	dst.PublicNetIDs = dedupStrings(append(dst.PublicNetIDs, src.PublicNetIDs...))
@@ -1902,14 +2234,28 @@ func endpointKey(ep DiscoveredEndpoint) string {
 	return string(ep.Channel) + "|" + ep.NetworkID + "|" + ep.Addr
 }
 
+func channelPriorityRank(c Channel) int {
+	switch c {
+	case ChannelLAN:
+		return 0
+	case ChannelBridge:
+		return 1
+	case ChannelStandalone:
+		return 2
+	default:
+		return 3
+	}
+}
+
 func sortDiscoveredEndpoints(eps []DiscoveredEndpoint) {
 	sort.SliceStable(eps, func(i, j int) bool {
 		a, b := eps[i], eps[j]
 		if a.Verified != b.Verified {
 			return a.Verified
 		}
-		if (a.Channel == ChannelBridge) != (b.Channel == ChannelBridge) {
-			return a.Channel == ChannelBridge
+		ra, rb := channelPriorityRank(a.Channel), channelPriorityRank(b.Channel)
+		if ra != rb {
+			return ra < rb
 		}
 		if a.RTTMs > 0 && b.RTTMs > 0 && a.RTTMs != b.RTTMs {
 			return a.RTTMs < b.RTTMs
@@ -1921,11 +2267,23 @@ func sortDiscoveredEndpoints(eps []DiscoveredEndpoint) {
 	})
 }
 
+func peerHasVerifiedEndpoint(p DiscoveredPeer) bool {
+	if p.SameHostVerified || p.ProbedVerified {
+		return true
+	}
+	for _, ep := range p.Endpoints {
+		if ep.Verified {
+			return true
+		}
+	}
+	return false
+}
+
 func sortDiscoveredPeers(peers []DiscoveredPeer) {
 	sort.SliceStable(peers, func(i, j int) bool {
 		a, b := peers[i], peers[j]
-		aVer := a.SameHostVerified || a.ProbedVerified
-		bVer := b.SameHostVerified || b.ProbedVerified
+		aVer := peerHasVerifiedEndpoint(a)
+		bVer := peerHasVerifiedEndpoint(b)
 		if aVer != bVer {
 			return aVer
 		}
@@ -1978,8 +2336,9 @@ func finalizeResolved(in []ResolvedEndpoint) []ResolvedEndpoint {
 		if aIP != bIP {
 			return aIP
 		}
-		if (a.Channel == ChannelBridge) != (b.Channel == ChannelBridge) {
-			return a.Channel == ChannelBridge
+		ra, rb := channelPriorityRank(a.Channel), channelPriorityRank(b.Channel)
+		if ra != rb {
+			return ra < rb
 		}
 		if a.RTTMs > 0 && b.RTTMs > 0 && a.RTTMs != b.RTTMs {
 			return a.RTTMs < b.RTTMs

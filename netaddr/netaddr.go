@@ -1321,6 +1321,13 @@ func FilterRemoteEndpoints(in []AdvertisedEndpoint, opts FilterOptions) []Endpoi
 	return NormalizeEndpoints(out)
 }
 
+// InterfaceSnapshots returns active OS network interface snapshots from any
+// registered platform provider (such as Android ConnectivityManager snapshots
+// on Android 11+) or the standard net.Interfaces fallback.
+func InterfaceSnapshots() ([]InterfaceSnapshot, error) {
+	return currentInterfaceSnapshots()
+}
+
 // currentInterfaceSnapshots returns snapshots from any registered platform
 // provider (e.g. Android ConnectivityManager) or the OS net.Interfaces fallback.
 func currentInterfaceSnapshots() ([]InterfaceSnapshot, error) {
@@ -1473,6 +1480,17 @@ func knownMeshKindFromName(lower string) (string, bool) {
 		return KindMesh, true
 	}
 	return "", false
+}
+
+// IsOverlayOrTUNInterface reports whether iface belongs to a known mesh/VPN
+// overlay adapter (Tailscale, EasyTier, WireGuard, ZeroTier, NetBird) or a
+// point-to-point OS TUN device that should not be treated as a physical LAN NIC.
+func IsOverlayOrTUNInterface(iface InterfaceSnapshot) bool {
+	lower := strings.ToLower(strings.TrimSpace(iface.Name))
+	if _, ok := knownMeshKindFromName(lower); ok {
+		return true
+	}
+	return isPointToPointTUN(iface, lower)
 }
 
 // isPointToPointTUN reports whether iface looks like an OS point-to-point TUN device.

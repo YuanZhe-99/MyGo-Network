@@ -3,6 +3,7 @@ package peerdisc_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/YuanZhe-99/MyGo-Network/bridge"
+	"github.com/YuanZhe-99/MyGo-Network/landisc"
+	"github.com/YuanZhe-99/MyGo-Network/netaddr"
 	"github.com/YuanZhe-99/MyGo-Network/nodeid"
 	"github.com/YuanZhe-99/MyGo-Network/peerdisc"
 )
@@ -513,5 +516,149 @@ func TestResolveNodeIDPipelineAndSOCKS5Routing(t *testing.T) {
 	}
 	if h2.socks5Dials.Load() == 0 {
 		t.Fatal("expected probe dial in DataplaneAndroidUserspace to route through bridge SOCKS5")
+	}
+}
+
+func TestChannelLANResolveSnapshotFilterAndSuspend(t *testing.T) {
+	probeConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("allocate ephemeral UDP port: %v", err)
+	}
+	testPort := probeConn.LocalAddr().(*net.UDPAddr).Port
+	_ = probeConn.Close()
+
+	mcastAddr := fmt.Sprintf("224.0.0.251:%d", testPort)
+	loopbackSnaps := func() ([]netaddr.InterfaceSnapshot, error) {
+		return []netaddr.InterfaceSnapshot{{
+			Name:  "lo",
+			Flags: net.FlagUp | net.FlagLoopback | net.FlagMulticast,
+			Addrs: []net.IPNet{{
+				IP:   net.IPv4(127, 0, 0, 1).To4(),
+				Mask: net.CIDRMask(8, 32),
+			}},
+		}}, nil
+	}
+
+	phoneID, _ := nodeid.Parse("6dfc 47e6 b1f9 7ee5")
+	hiddenID, _ := nodeid.Parse("8888 7777 6666 5555")
+	desktopID, _ := nodeid.Parse("1234 5678 9abc def0")
+
+	// Phone peer advertising dynamic port via Channel 3 LAN mDNS (ZERO bridge, ZERO standalone EasyTier!).
+	phoneEng := peerdisc.New(peerdisc.Config{
+		Service:    "androfuse",
+		AppID:      "com.example.androfuse",
+		SelfNodeID: func() nodeid.NodeID { return phoneID },
+		EnableLAN:  true,
+		LANConfig: &landisc.Config{
+			MulticastAddr:      mcastAddr,
+			AllowLoopback:      true,
+			InterfaceSnapshots: loopbackSnaps,
+			QueryWindow:        300 * time.Millisecond,
+		},
+	})
+	defer phoneEng.Close()
+
+	if err := phoneEng.SetLocalAdvertisement(54321, "Pixel 9", "android", map[string]string{"kind": "phone"}); err != nil {
+		t.Fatalf("phoneEng.SetLocalAdvertisement: %v", err)
+	}
+	if !phoneEng.LANService().IsAdvertising() {
+		t.Fatal("expected phoneEng LAN responder to be active")
+	}
+
+	// Second peer whose meta["kind"] == "hidden" is filtered from passive Snapshot,
+	// yet MUST remain resolvable via explicit ResolveNodeID!
+	hiddenEng := peerdisc.New(peerdisc.Config{
+		Service:    "androfuse",
+		SelfNodeID: func() nodeid.NodeID { return hiddenID },
+		EnableLAN:  true,
+		LANConfig: &landisc.Config{
+			MulticastAddr:      mcastAddr,
+			AllowLoopback:      true,
+			InterfaceSnapshots: loopbackSnaps,
+			QueryWindow:        300 * time.Millisecond,
+		},
+	})
+	defer hiddenEng.Close()
+	if err := hiddenEng.SetLocalAdvertisement(54322, "Hidden Tablet", "android", map[string]string{"kind": "hidden"}); err != nil {
+		t.Fatalf("hiddenEng.SetLocalAdvertisement: %v", err)
+	}
+
+	// Desktop peer with ZERO BridgeClient, ZERO StandalonePeers, ZERO responder (pure on-demand Channel 3!).
+	desktopEng := peerdisc.New(peerdisc.Config{
+		Service:    "androfuse",
+		SelfNodeID: func() nodeid.NodeID { return desktopID },
+		EnableLAN:  true,
+		LANConfig: &landisc.Config{
+			MulticastAddr:      mcastAddr,
+			AllowLoopback:      true,
+			InterfaceSnapshots: loopbackSnaps,
+			QueryWindow:        350 * time.Millisecond,
+		},
+		FilterLANPeer: func(p landisc.Peer) bool {
+			return p.Meta["kind"] != "hidden"
+		},
+	})
+	defer desktopEng.Close()
+
+	// 1. ResolveNodeID over pure ChannelLAN resolves <lan_ip>:<dynamic_port> in <450ms!
+	t0 := time.Now()
+	resolved, err := desktopEng.ResolveNodeID(context.Background(), phoneID, nil, peerdisc.Input{})
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("ResolveNodeID over pure ChannelLAN failed: %v", err)
+	}
+	if len(resolved) != 1 || resolved[0].Channel != peerdisc.ChannelLAN ||
+		resolved[0].NetworkID != peerdisc.LANNetworkID || resolved[0].NetworkName != peerdisc.LANNetworkName ||
+		resolved[0].Addr != "127.0.0.1:54321" || resolved[0].Port != 54321 ||
+		resolved[0].DisplayName != "Pixel 9" || resolved[0].Platform != "android" ||
+		resolved[0].Meta["kind"] != "phone" || !resolved[0].Verified {
+		t.Fatalf("unexpected ChannelLAN ResolveNodeID result: %+v", resolved)
+	}
+	if elapsed >= 450*time.Millisecond {
+		t.Fatalf("expected ChannelLAN ResolveNodeID in <450ms, took %v", elapsed)
+	}
+
+	// 2. Refresh merges ChannelLAN ("lan") with ChannelBridge into deduplicated Peers + ByNetwork["lan"].
+	snap := desktopEng.Refresh(context.Background(), peerdisc.Input{
+		HubStatus: &bridge.Status{
+			Networks: []bridge.NetworkStatus{{ID: "ts-1", Kind: "tailscale", Name: "tailnet", Connected: true}},
+		},
+		BridgePeers: []bridge.PeerRecord{{
+			NodeID:           phoneID,
+			DisplayName:      "Pixel 9",
+			SameHostVerified: true,
+			IPv4s:            []string{"100.64.0.22"},
+			NetworkIDs:       []string{"ts-1"},
+			Services:         []bridge.ServiceRegistration{{Service: "androfuse", Port: 54321}},
+		}},
+	})
+	// hiddenID must be filtered out by FilterLANPeer in passive Snapshot, leaving only phoneID.
+	if len(snap.Peers) != 1 || snap.Peers[0].NodeID != phoneID {
+		t.Fatalf("expected 1 filtered deduplicated peer (phoneID), got %+v", snap.Peers)
+	}
+	if len(snap.Peers[0].Channels) != 2 || len(snap.Peers[0].Endpoints) != 2 {
+		t.Fatalf("expected phoneID to merge ChannelBridge + ChannelLAN endpoints, got %+v", snap.Peers[0])
+	}
+	if snap.Peers[0].Endpoints[0].Channel != peerdisc.ChannelLAN {
+		t.Fatalf("expected direct ChannelLAN endpoint ranked first, got %+v", snap.Peers[0].Endpoints)
+	}
+	if len(snap.ByNetwork[peerdisc.LANNetworkID]) != 1 || snap.ByNetwork[peerdisc.LANNetworkID][0].NodeID != phoneID {
+		t.Fatalf("expected phoneID in ByNetwork[lan], got %+v", snap.ByNetwork)
+	}
+
+	// 3. Explicit ResolveNodeID MUST NOT discard hiddenID despite FilterLANPeer!
+	hiddenRes, err := desktopEng.ResolveNodeID(context.Background(), hiddenID, nil, peerdisc.Input{})
+	if err != nil || len(hiddenRes) != 1 || hiddenRes[0].Addr != "127.0.0.1:54322" {
+		t.Fatalf("FilterLANPeer must never discard explicit ResolveNodeID target: res=%+v err=%v", hiddenRes, err)
+	}
+
+	// 4. SetSuspended(true) on phoneEng tears down its LAN mDNS responder socket immediately.
+	phoneEng.SetSuspended(true)
+	if phoneEng.LANService().IsAdvertising() {
+		t.Fatal("expected phoneEng.SetSuspended(true) to tear down landisc responder socket")
+	}
+	phoneEng.SetSuspended(false)
+	if !phoneEng.LANService().IsAdvertising() {
+		t.Fatal("expected phoneEng.SetSuspended(false) to resume landisc responder socket")
 	}
 }

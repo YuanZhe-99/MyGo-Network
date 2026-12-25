@@ -7,15 +7,15 @@ This guide walks through installing `MyGo-Network`, choosing the right integrati
 Require `MyGo-Network` in a Go **1.27.5+** module:
 
 ```sh
-go get github.com/YuanZhe-99/MyGo-Network@v0.2.0
+go get github.com/YuanZhe-99/MyGo-Network@v0.2.1
 ```
 
 Choose one of two integration profiles depending on how your application communicates:
 
 | Integration Profile | Packages Used | When to Choose |
 |---|---|---|
-| **Peer-to-Peer (P2P) Application** | `nodeid`, `bridge`, `peerdisc`, `netkey`, `arbitrator`, `etcores` (desktop), `netaddr`, `endpoints`, `dialer`, `androidbridge` (Android) | Applications where devices accept and initiate peer connections directly and ship an embedded or on-demand `no_tun` EasyTier option when no App Network Assistant is installed |
-| **Client-Only Application** | `nodeid` (optional), `bridge`, `peerdisc` (optional), `netaddr`, `endpoints`, `dialer`, `androidbridge` (Android) | Applications connecting primarily to a user's self-hosted server or NAS over IP/HTTPS URLs, gaining optional zero-config Tailscale and EasyTier reachability whenever EasyTier MyGo runs locally |
+| **Peer-to-Peer (P2P) Application** | `nodeid`, `bridge`, `peerdisc`, `landisc`, `netkey`, `arbitrator`, `etcores` (desktop), `netaddr`, `endpoints`, `dialer`, `androidbridge` (Android) | Applications where devices accept and initiate peer connections directly and ship an embedded or on-demand `no_tun` EasyTier option when no App Network Assistant is installed |
+| **Client-Only Application** | `nodeid` (optional), `bridge`, `peerdisc` (optional), `landisc` (optional), `netaddr`, `endpoints`, `dialer`, `androidbridge` (Android) | Applications connecting primarily to a user's self-hosted server or NAS over IP/HTTPS URLs, gaining optional zero-config LAN mDNS, Tailscale, and EasyTier reachability |
 
 ## 2. Node Identity and Single-Box Target Parsing (`nodeid`)
 
@@ -62,7 +62,7 @@ func InspectLocalAndRemoteTarget(rawInput string) error {
 `bridge.NewDefaultClient()` automatically checks any registered platform dialer first (Android Binder `Os.socketpair`) and then desktop Unix sockets (`bridge.SystemSocketPath()` followed by `bridge.UserSocketPath()`). If EasyTier MyGo is not installed or its App Network Assistant is turned off, `client.Status(ctx)` returns `bridge.ErrUnavailable` immediately so your app continues in standalone/direct mode with zero delay.
 
 - **Lifecycle-aware zero-polling coordinator (`bridge.Manager`)**: Wrap `bridge.Client` in `bridge.NewManager` instead of polling `Status`/`Peers` on timers. Client-role apps use `BackgroundSuspend` (default) to close all hub connections and call `OnIdleSuspend` (`unbindService` on Android) `15s` after leaving foreground with zero active leases; server-role apps accepting unsolicited background inbound connections use `BackgroundPassiveInbound` to close `OpWatch` with zero idle hub lease while keeping `ServiceRegistration` (and userspace-only `ListenInbound`) open on `epoll_wait`. Hold hub wake leases strictly during active transfers or sessions via `mgr.AcquireActivity(reason)`.
-- **Dynamic ports & unified Channel 1 + Channel 2 discovery (`endpoints.ListenDynamicTCP`, `peerdisc`)**: Bind a conflict-free OS-allocated TCP port via `endpoints.ListenDynamicTCP(host, preferredPort)`, encode it into compact 32-byte standalone EasyTier hostnames via `peerdisc.FormatMeshHostname(service, nodeIDHex, port)`, and use `peerdisc.Engine` (`BuildSnapshot`, `Refresh`, `ResolveNodeID` with `ResolveQuery{Refresh: true}`) for deduplicated per-network device lists and on-demand cached resolution.
+- **Dynamic ports & unified 3-channel discovery (`endpoints.ListenDynamicTCP`, `landisc`, `peerdisc`)**: Bind a conflict-free OS-allocated TCP port via `endpoints.ListenDynamicTCP(host, preferredPort)`, encode it into compact 32-byte standalone EasyTier hostnames via `peerdisc.FormatMeshHostname(service, nodeIDHex, port)`, enable zero-custom-port Channel 3 LAN mDNS (`_mygo._tcp.local.`) via `peerdisc.Config{EnableLAN: true}` and `Engine.SetLocalAdvertisement` (auto-tearing down its `:5353` socket with a `TTL=0` goodbye on `SetSuspended(true)`), and use `peerdisc.Engine` (`BuildSnapshot`, `Refresh`, `ResolveNodeID`) for deduplicated per-network device lists (including `"lan"`) and parallel `<450ms` on-demand resolution.
 - **Low-level sessions**: Direct `client.Status`, `client.Watch`, `client.Resolve`, `client.RegisterServiceSession`, and `client.AcquireLease` remain available when custom orchestration is required; closing any `*bridge.Session` or exiting releases resources automatically on socket EOF.
 
 ## 4. Deduplicating Standalone EasyTier Networks (`arbitrator` and `etcores`)
