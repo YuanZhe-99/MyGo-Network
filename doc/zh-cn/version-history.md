@@ -1,5 +1,12 @@
 # 版本历史
 
+## 0.1.4（2026-12-25）
+
+- **完善融合哨兵、链路本地地址与本地化虚拟交换机过滤**（`netaddr`、`endpoints`）：扩展 `IsEasyTierSentinelIP` 与 `IsInvalidProxyOrReservedIP`，将 `100.100.100.1` 与完整 `fd4d:7947:6f00::/48` 融合 ULA 网段连同 `100.100.100.2`、`100.100.100.53`、`100.100.100.100`、`100.100.100.101`、`127.0.0.153`、`169.254.53.53` 一并拦截，补全带区域标识的 IPv6 链路本地地址（`fe80::1%zone`）识别；扩展 `IsLocalVirtualBridgeName` 以覆盖中英文 Windows Hyper-V 虚拟交换机（`vEthernet (默认交换机)`、`vEthernet (`、`vSwitch (`、`Hyper-V`、`默认交换机`）、WSL/Sandbox/Multipass/Lima/OrbStack/Colima/Parallels 以及 Windows 伪隧道/调试/蓝牙网卡（`ISATAP`、`Teredo`、`6to4`、`IP-HTTPS`、`WAN Miniport`、`kdnic`、`Bluetooth`）。
+- **拒绝裸 DNS 区域后缀并自动清洗历史脏地址**（`netaddr`、`endpoints`）：新增 `IsBareOverlayZone` 并在 `cleanHostDomain`、`MergeBridgeStatus`、`ClassifyInterfaces`、`FilterRemoteEndpoints`、`NormalizeEndpoints`、`LookupPTRAt` 与 `endpoints.PeerEndpoints.Ranked` 中统一执行，彻底拒收并自动清除 `et.net`、`ts.net`、三段 `<tailnet>.ts.net`、`mygo.internal`、`local` 等裸区域后缀以及三段 `<net>.mygo.internal` 裸网络区 `NetworkStatus.ScopedDomain`。
+- **自动融合桥接探测与统一 MyGo DNS 域名恢复**（`netaddr`）：`DetectLocalEndpoints` 在 `hubStatus == nil` 时自动发起 `250 ms` 快速 `bridge.NewDefaultClient().Status` 探测以自动发现融合模式下的覆盖网 IP 与域名；自动为无端口 DNS 地址（如 `"100.100.100.53"`）补全 `:53`；在 `probeLocalMeshDomains`、`EnrichEndpointsByLocalPTR` 与 `MergeBridgeStatus` 中直查 EasyTier MyGo 统一 DNS（`hubStatus.DNSAddr`、`100.100.100.53:53`、`127.0.0.153:53`）并结合正向 `A` 记录校验恢复 `*.ts.net`、`*.et.net` 与 `*.mygo.internal` 主机全限定域名（兼容仅上报裸区域后缀的旧版守护进程），并确保通用 `*.ts.net`/`*.et.net` 域名与 `SelfIPv4` 始终优先于 `*.mygo.internal` 广播，使未安装 EasyTier MyGo 的独立对端仍可通过通道 3 直连；将直查 DNS 单次超时提升至 `550 ms`，并补全 Windows 下 Tailscale 与 EasyTier CLI 探测路径（含 `%LOCALAPPDATA%` 与共享 `MyGo/cores` 目录）。
+- 2026-12-25 检查：Go 1.27.5 / `MyGo-Helper` v0.1.0 / `golang.org/x/sys` v0.51.0 / EasyTier `etcores` 锁定版本 v2.7.2。
+
 ## 0.1.3（2026-12-25）
 
 - **预置官方 Android 发布版 APK 签名证书白名单**（`androidbridge`）：在 Go 侧新增 `DefaultOfficialCertFingerprints()` 与 `NewOfficialCertAllowlist(...)`，并在 `androidbridge/android/MyGoCertAllowlist.kt` 中预置 `DEFAULT_OFFICIAL_SHA256`（`init { registerOfficialFingerprints(*DEFAULT_OFFICIAL_SHA256) }`），内置经核验的官方 MyGo Android 发布版 APK 当前有效 X.509 DER 证书 SHA-256 指纹。

@@ -236,7 +236,7 @@ func ReconcileStandaloneMesh(
 所有 MyGo 应用（无论是对等应用还是纯客户端应用）统一通过 `netaddr`、`endpoints` 与 `dialer` 发现和拨号对端地址：
 
 1. **净化本机与对端候选地址（`netaddr`）**：
-   - `netaddr.DetectLocalEndpoints` + `netaddr.MergeBridgeStatus` 自动汇总真实局域网、`.local` mDNS、自建组网与 App 组网助手地址，同时硬编码剔除各类代理 TUN 网卡（Clash、Mihomo、Sing-box、Surge、Hiddify、V2Ray、Xray、Karing、FlClash）、移动蜂窝运营商 CGNAT 网卡（`rmnet`、`ccmni`、`pdp_ip`、`clat`、`wwan`）、`198.18.0.0/15` Fake-IP、Docker/WSL/VM/Waydroid 虚拟网桥，以及 EasyTier MyGo 融合与 DNS 占位哨兵地址（`100.100.100.2`、`100.100.100.53`、`100.100.100.100`、`100.100.100.101`、`fd4d:7947:6f00::1`、`169.254.53.53`、`127.0.0.153`）。
+   - `netaddr.DetectLocalEndpoints` + `netaddr.MergeBridgeStatus` 自动汇总真实局域网、`.local` mDNS、自建组网与 App 组网助手地址（需要时自动探测 `bridge.Status` 并直查 EasyTier MyGo 统一 DNS `100.100.100.53:53` / `127.0.0.153:53` / `hubStatus.DNSAddr`），同时硬编码剔除各类代理 TUN 网卡（Clash、Mihomo、Sing-box、Surge、Hiddify、V2Ray、Xray、Karing、FlClash）、移动蜂窝运营商 CGNAT 网卡（`rmnet`、`ccmni`、`pdp_ip`、`clat`、`wwan`）、`198.18.0.0/15` Fake-IP、链路本地地址（`169.254.0.0/16`、`fe80::/10`）、Docker/WSL/Hyper-V/VM/Waydroid/伪隧道网桥、EasyTier MyGo 融合与 DNS 占位哨兵地址（`100.100.100.1`、`100.100.100.2`、`100.100.100.53`、`100.100.100.100`、`100.100.100.101`、`fd4d:7947:6f00::/48`、`169.254.53.53`、`127.0.0.153`），以及裸覆盖网 DNS 区域后缀（`et.net`、`ts.net`、`<tailnet>.ts.net`、`mygo.internal`）。
    - `netaddr.FilterRemoteEndpoints` 严格清洗对端上报的地址列表，除非已通过密码学验签确认对端就是本机自身（`AllowLoopback: true`），否则**绝不**采纳 `127.0.0.1` 或 `::1`，彻底杜绝用户态 `no_tun` 引擎将远端连接改写为回环来源地址所引发的自连死锁陷阱。
    - 在 Android 11+（`targetSdk 36`）上，通过 `netaddr.RegisterInterfaceProvider` + `androidbridge.ToInterfaceSnapshots` 注入 `ConnectivityManager` 链路快照，绕过系统对普通应用直接读取 `NETLINK_ROUTE` 套接字的权限封锁。
 2. **三层地址分级与并行窗口竞速（`endpoints`）**：

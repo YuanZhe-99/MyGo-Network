@@ -170,10 +170,12 @@ Obtain explicit confirmation from the user before changing any of these invarian
   administrative route, DNS, exit-node, or certificate mutations to the bridge protocol.
 - **Endpoint hygiene and loopback safety (`netaddr`, `dialer`).** Exclude proxy TUNs, mobile
   cellular carrier CGNAT links (`rmnet`, `ccmni`, `pdp_ip`, `clat`, `wwan`), `198.18.0.0/15`
-  Fake-IPs (`dialer.ErrFakeIPBlocked`), virtual VM/container bridges, and Fusion or DNS sentinel
-  addresses (`100.100.100.2`, `100.100.100.53`, `100.100.100.100`, `100.100.100.101`,
-  `fd4d:7947:6f00::1`, `169.254.53.53`, `127.0.0.153`) from advertised endpoints, and never treat a
-  `127.0.0.1` remote socket address alone as proof of same-host origin.
+  Fake-IPs (`dialer.ErrFakeIPBlocked`), link-local ranges (`169.254.0.0/16`, `fe80::/10`),
+  virtual VM/container/localized Hyper-V/pseudo bridges, bare overlay DNS zone suffixes (`et.net`,
+  `ts.net`, `<tailnet>.ts.net`, `mygo.internal`), and Fusion or DNS sentinel addresses
+  (`100.100.100.1`, `100.100.100.2`, `100.100.100.53`, `100.100.100.100`, `100.100.100.101`,
+  `fd4d:7947:6f00::/48`, `169.254.53.53`, `127.0.0.153`) from advertised endpoints, and never
+  treat a `127.0.0.1` remote socket address alone as proof of same-host origin.
 - **On-demand verified cores (`etcores`).** Never download EasyTier binaries on package import or
   startup; fetch archives only on explicit caller request (`EnsureInstalled` / `Install`) and verify
   SHA-256 digests before atomic installation.

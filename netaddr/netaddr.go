@@ -30,6 +30,10 @@ const (
 	TailscaleQuad100Addr = "100.100.100.100:53"
 	// EasyTierMagicDNSAddr is EasyTier's default device-local MagicDNS resolver.
 	EasyTierMagicDNSAddr = "100.100.100.101:53"
+	// EasyTierMyGoFusionDNSAddr is EasyTier MyGo's unified Fusion virtual DNS resolver.
+	EasyTierMyGoFusionDNSAddr = "100.100.100.53:53"
+	// EasyTierMyGoLocalDNSAddr is EasyTier MyGo's desktop local DNS resolver.
+	EasyTierMyGoLocalDNSAddr = "127.0.0.153:53"
 
 	// KindManual identifies an explicitly configured hostname or IP endpoint.
 	KindManual = "manual"
@@ -62,18 +66,28 @@ const (
 	maxAdvertisedEndpoints = 16
 	maxPeerEndpoints       = 24
 	localEndpointCacheTTL  = 2 * time.Minute
+	directDNSQueryTimeout  = 550 * time.Millisecond
+	directDNSDialTimeout   = 500 * time.Millisecond
+	autoBridgeProbeTimeout = 250 * time.Millisecond
 )
 
-// easyTierSentinels lists Easytier-MyGo internal Fusion TUN and DNS sentinel
-// addresses that must never be advertised or accepted as peer endpoints.
+// easyTierFusionIPv6Prefix is Easytier-MyGo's internal Fusion TUN IPv6 ULA
+// prefix (fd4d:7947:6f00::/48) that must never be advertised or accepted as a peer IP.
+var easyTierFusionIPv6Prefix = netip.MustParsePrefix("fd4d:7947:6f00::/48")
+
+// easyTierFusionTUNIPv4 is Easytier-MyGo's fixed Fusion TUN host IPv4 address.
+var easyTierFusionTUNIPv4 = netip.MustParseAddr("100.100.100.2")
+
+// easyTierSentinels lists Easytier-MyGo internal Fusion TUN, gateway, and DNS
+// sentinel addresses that must never be advertised or accepted as peer endpoints.
 var easyTierSentinels = map[netip.Addr]struct{}{
-	netip.MustParseAddr("100.100.100.2"):     {},
-	netip.MustParseAddr("100.100.100.53"):    {},
-	netip.MustParseAddr("100.100.100.100"):   {},
-	netip.MustParseAddr("100.100.100.101"):   {},
-	netip.MustParseAddr("fd4d:7947:6f00::1"): {},
-	netip.MustParseAddr("169.254.53.53"):     {},
-	netip.MustParseAddr("127.0.0.153"):       {},
+	netip.MustParseAddr("100.100.100.1"):   {},
+	netip.MustParseAddr("100.100.100.2"):   {},
+	netip.MustParseAddr("100.100.100.53"):  {},
+	netip.MustParseAddr("100.100.100.100"): {},
+	netip.MustParseAddr("100.100.100.101"): {},
+	netip.MustParseAddr("169.254.53.53"):   {},
+	netip.MustParseAddr("127.0.0.153"):     {},
 }
 
 // InterfaceSnapshot is an immutable snapshot of one OS network interface used
@@ -128,11 +142,14 @@ var (
 	probeMu               sync.RWMutex
 	tailscaleDNSServer    = TailscaleQuad100Addr
 	easyTierDNSServer     = EasyTierMagicDNSAddr
+	fusionDNSServers      = []string{EasyTierMyGoFusionDNSAddr, EasyTierMyGoLocalDNSAddr}
 	dnsOverrideActive     bool
 	systemLookupIPFn      = defaultSystemLookupIP
 	tailscaleCLIProbeFn   = probeTailscaleCLI
 	easyTierCLIProbeFn    = probeEasyTierCLI
 	localMDNSHostnameFn   = detectLocalMDNSHostname
+	localHostLabelFn      = defaultLocalHostLabel
+	bridgeStatusProbeFn   = defaultBridgeStatusProbe
 	interfaceProviderFn   func() ([]InterfaceSnapshot, error)
 	localInterfacesSnapFn = snapshotOSInterfaces
 
@@ -182,8 +199,9 @@ func IsMagicDNSServiceIP(ip net.IP) bool {
 }
 
 // IsEasyTierSentinelIP reports whether ip is one of Easytier-MyGo's internal
-// Fusion TUN or DNS sentinel addresses (100.100.100.2, 100.100.100.53,
-// 100.100.100.100, 100.100.100.101, fd4d:7947:6f00::1, 169.254.53.53, 127.0.0.153).
+// Fusion TUN, gateway, or DNS sentinel addresses (100.100.100.1, 100.100.100.2,
+// 100.100.100.53, 100.100.100.100, 100.100.100.101, 169.254.53.53, 127.0.0.153,
+// or any address in fd4d:7947:6f00::/48).
 func IsEasyTierSentinelIP(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -192,7 +210,11 @@ func IsEasyTierSentinelIP(ip net.IP) bool {
 	if !ok {
 		return false
 	}
-	_, found := easyTierSentinels[addr.Unmap()]
+	unmapped := addr.Unmap()
+	if easyTierFusionIPv6Prefix.Contains(unmapped) {
+		return true
+	}
+	_, found := easyTierSentinels[unmapped]
 	return found
 }
 
@@ -314,7 +336,41 @@ func IsHostname(addr string) bool {
 	if err != nil || host == "" {
 		return false
 	}
-	return net.ParseIP(host) == nil
+	return parseIPAllowZone(host) == nil
+}
+
+// IsBareOverlayZone reports whether host (or the host portion of host:port) is
+// a bare overlay DNS zone suffix rather than a concrete host FQDN:
+//   - "et.net" (valid EasyTier host FQDNs have >= 3 labels: <host>.et.net)
+//   - "ts.net" or "<tailnet>.ts.net" (valid Tailscale MagicDNS host FQDNs have >= 4 labels: <host>.<tailnet>.ts.net)
+//   - "mygo.internal" (valid MyGo DNS hostnames have >= 3 labels; network-scoped hosts have >= 4 labels: <host>.<net>.mygo.internal)
+//   - "local" (valid mDNS hostnames have >= 2 labels: <host>.local)
+func IsBareOverlayZone(host string) bool {
+	s := strings.TrimSpace(host)
+	if s == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	}
+	s = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]"))
+	s = strings.ToLower(strings.Trim(s, "."))
+	if s == "" || parseIPAllowZone(s) != nil {
+		return false
+	}
+	labels := strings.Split(s, ".")
+	switch {
+	case s == "local":
+		return true
+	case s == "et.net":
+		return true
+	case s == "ts.net" || (strings.HasSuffix(s, ".ts.net") && len(labels) < 4):
+		return true
+	case s == "mygo.internal":
+		return true
+	default:
+		return false
+	}
 }
 
 // IsLoopbackAddress reports whether addr targets localhost or a loopback IP literal.
@@ -331,7 +387,7 @@ func IsLoopbackAddress(addr string) bool {
 	if lh == "localhost" || strings.HasSuffix(lh, ".localhost") {
 		return true
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+	if ip := parseIPAllowZone(host); ip != nil && ip.IsLoopback() {
 		return true
 	}
 	return false
@@ -348,7 +404,7 @@ func IsInvalidProxyOrReservedAddress(addr string) bool {
 	if err != nil || host == "" {
 		return true
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if ip := parseIPAllowZone(host); ip != nil {
 		return IsInvalidProxyOrReservedIP(ip)
 	}
 	return false
@@ -473,13 +529,13 @@ func EndpointKindRank(kind string) int {
 
 // NormalizeEndpoints cleans, deduplicates (preferring higher-priority provenance
 // and richer overlay network kinds), and caps remote Endpoint entries while
-// dropping invalid proxy/sentinel/reserved IP literals.
+// dropping invalid proxy/sentinel/reserved IP literals and bare overlay DNS zones.
 func NormalizeEndpoints(in []Endpoint) []Endpoint {
 	byKey := map[string]int{}
 	out := make([]Endpoint, 0, len(in))
 	for _, ep := range in {
 		norm := NormalizeAddress(ep.Addr, "")
-		if norm == "" || IsInvalidProxyOrReservedAddress(norm) {
+		if norm == "" || IsInvalidProxyOrReservedAddress(norm) || IsBareOverlayZone(norm) {
 			continue
 		}
 		ep.Addr = norm
@@ -549,7 +605,9 @@ func IsProxyTUNName(name string) bool {
 }
 
 // IsLocalVirtualBridgeName reports whether an interface name belongs to a
-// local-only container, VM host-only switch, WSL, Waydroid, or macOS bridgeN/peer link.
+// local-only container, VM/Hyper-V host-only switch (including localized
+// Windows Hyper-V switch names), WSL, Sandbox, Waydroid, macOS bridgeN/peer
+// link, or Windows pseudo/debug/tunnel adapter.
 func IsLocalVirtualBridgeName(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if isDockerBridgeName(lower) || isMacOSVMBridge(lower) {
@@ -558,7 +616,10 @@ func IsLocalVirtualBridgeName(name string) bool {
 	for _, sub := range []string{
 		"docker", "veth", "virbr", "podman", "flannel", "calico",
 		"lxcbr", "lxdbr", "waydroid",
-		"vethernet (default switch)", "vethernet (wsl",
+		"vethernet (", "vethernet (default switch)", "vethernet (wsl",
+		"vswitch (", "hyper-v", "default switch", "默认交换机",
+		"wsl", "sandbox", "multipass", "lima", "orbstack", "colima", "parallels",
+		"isatap", "teredo", "6to4", "iphttps", "ip-https", "wan miniport", "kdnic", "kernel debug", "bluetooth", "蓝牙",
 		"vmware", "vmnet", "virtualbox", "vboxnet",
 		"npcap loopback", "vmenet",
 	} {
@@ -566,7 +627,7 @@ func IsLocalVirtualBridgeName(name string) bool {
 			return true
 		}
 	}
-	for _, prefix := range []string{"cni", "awdl", "llw", "anpi", "ap1", "wsl"} {
+	for _, prefix := range []string{"cni", "awdl", "llw", "anpi", "ap1", "wsl", "vethernet"} {
 		if matchAdapterToken(lower, prefix) {
 			return true
 		}
@@ -605,7 +666,7 @@ func ClassifyInterfaces(ifaces []InterfaceSnapshot, port string, mesh MeshProbeR
 	seen := map[string]int{}
 	add := func(ep AdvertisedEndpoint, isDomain bool) {
 		norm := NormalizeAddress(ep.Addr, "")
-		if norm == "" || (!ep.Manual && IsInvalidProxyOrReservedAddress(norm)) {
+		if norm == "" || IsBareOverlayZone(norm) || (!ep.Manual && IsInvalidProxyOrReservedAddress(norm)) {
 			return
 		}
 		ep.Addr = norm
@@ -668,16 +729,16 @@ func ClassifyInterfaces(ifaces []InterfaceSnapshot, port string, mesh MeshProbeR
 		}
 	}
 
-	if h := cleanDomainLabel(mesh.MDNSHostname); h != "" {
+	if h := cleanHostDomain(mesh.MDNSHostname); h != "" {
 		add(AdvertisedEndpoint{Addr: net.JoinHostPort(h, port), Kind: KindMDNS}, true)
 	}
 	for _, d := range mesh.TailscaleDomains {
-		if h := cleanDomainLabel(d); h != "" {
+		if h := cleanHostDomain(d); h != "" {
 			add(AdvertisedEndpoint{Addr: net.JoinHostPort(h, port), Kind: KindTailscale}, true)
 		}
 	}
 	for _, d := range mesh.EasyTierDomains {
-		if h := cleanDomainLabel(d); h != "" {
+		if h := cleanHostDomain(d); h != "" && !isBareScopedMyGoZone(h) {
 			add(AdvertisedEndpoint{Addr: net.JoinHostPort(h, port), Kind: KindEasyTier}, true)
 		}
 	}
@@ -702,17 +763,30 @@ func ClassifyInterfaces(ifaces []InterfaceSnapshot, port string, mesh MeshProbeR
 
 // MergeBridgeStatus merges authoritative overlay endpoints (SelfIPv4, SelfIPv6,
 // MagicDNSDomain, ScopedDomain) from an active Easytier-MyGo bridge.Status into eps.
+// Bare DNS zone suffixes (such as "et.net", "<tailnet>.ts.net", "mygo.internal",
+// or 3-label "<net>.mygo.internal" network zones) are never advertised; when
+// st.DNSAddr is available, self IPv4s missing concrete host FQDNs are recovered
+// via direct reverse PTR and forward A verification against st.DNSAddr.
 // Inputs: eps is the base endpoint slice; port is the listening port; st may be nil.
 // Returns: deduplicated AdvertisedEndpoint slice prioritizing authoritative hub overlay metadata.
 func MergeBridgeStatus(eps []AdvertisedEndpoint, port string, st *bridge.Status) []AdvertisedEndpoint {
+	return mergeBridgeStatusWithContext(context.Background(), eps, port, st, nil)
+}
+
+// mergeBridgeStatusWithContext merges authoritative hub status endpoints using
+// ctx for bounded DNS recovery against st.DNSAddr (and optional fallbackDNS).
+func mergeBridgeStatusWithContext(ctx context.Context, eps []AdvertisedEndpoint, port string, st *bridge.Status, fallbackDNS []string) []AdvertisedEndpoint {
 	if st == nil || len(st.Networks) == 0 || strings.TrimSpace(port) == "" {
 		return append([]AdvertisedEndpoint(nil), eps...)
 	}
-	out := make([]AdvertisedEndpoint, 0, len(eps)+len(st.Networks)*3)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	out := make([]AdvertisedEndpoint, 0, len(eps)+len(st.Networks)*4)
 	byAddr := map[string]int{}
 	upsert := func(ep AdvertisedEndpoint, overwrite bool) {
 		norm := NormalizeAddress(ep.Addr, "")
-		if norm == "" || (!ep.Manual && IsInvalidProxyOrReservedAddress(norm)) {
+		if norm == "" || IsBareOverlayZone(norm) || (!ep.Manual && IsInvalidProxyOrReservedAddress(norm)) {
 			return
 		}
 		ep.Addr = norm
@@ -733,6 +807,26 @@ func MergeBridgeStatus(eps []AdvertisedEndpoint, port string, st *bridge.Status)
 	for _, ep := range eps {
 		upsert(ep, false)
 	}
+
+	var recoveryDNS []string
+	if hubDNS := normalizeDNSServerAddr(st.DNSAddr); hubDNS != "" {
+		recoveryDNS = appendUniqueString(recoveryDNS, hubDNS)
+	}
+	for _, raw := range fallbackDNS {
+		if d := normalizeDNSServerAddr(raw); d != "" {
+			recoveryDNS = appendUniqueString(recoveryDNS, d)
+		}
+	}
+
+	type recoverJob struct {
+		netID      string
+		kind       string
+		selfIPv4   string
+		bareZones  []string
+		seedLabels []string
+	}
+	var jobs []recoverJob
+
 	for _, n := range st.Networks {
 		if !n.Connected {
 			continue
@@ -741,17 +835,165 @@ func MergeBridgeStatus(eps []AdvertisedEndpoint, port string, st *bridge.Status)
 		if strings.EqualFold(n.Kind, "tailscale") {
 			kind = KindTailscale
 		}
-		if d := cleanDomainLabel(n.ScopedDomain); d != "" {
-			upsert(AdvertisedEndpoint{Addr: net.JoinHostPort(d, port), Kind: kind, NetworkID: n.ID}, true)
+
+		scopedHost := cleanHostDomain(n.ScopedDomain)
+		if isBareScopedMyGoZone(scopedHost) {
+			scopedHost = ""
 		}
-		if d := cleanDomainLabel(n.MagicDNSDomain); d != "" {
-			upsert(AdvertisedEndpoint{Addr: net.JoinHostPort(d, port), Kind: kind, NetworkID: n.ID}, true)
+		if scopedHost != "" {
+			upsert(AdvertisedEndpoint{Addr: net.JoinHostPort(scopedHost, port), Kind: kind, NetworkID: n.ID}, true)
 		}
+
+		magicHost := cleanHostDomain(n.MagicDNSDomain)
+		if isBareScopedMyGoZone(magicHost) {
+			magicHost = ""
+		}
+		if magicHost != "" {
+			upsert(AdvertisedEndpoint{Addr: net.JoinHostPort(magicHost, port), Kind: kind, NetworkID: n.ID}, true)
+		}
+
+		selfV4 := ""
 		if ip := net.ParseIP(strings.TrimSpace(n.SelfIPv4)); ip != nil && !ip.IsLoopback() && !IsInvalidProxyOrReservedIP(ip) {
 			upsert(AdvertisedEndpoint{Addr: net.JoinHostPort(ip.String(), port), Kind: kind, NetworkID: n.ID}, true)
+			if v4 := ip.To4(); v4 != nil {
+				selfV4 = v4.String()
+			}
 		}
 		if ip := net.ParseIP(strings.TrimSpace(n.SelfIPv6)); ip != nil && !ip.IsLoopback() && !IsInvalidProxyOrReservedIP(ip) {
 			upsert(AdvertisedEndpoint{Addr: net.JoinHostPort(ip.String(), port), Kind: kind, NetworkID: n.ID}, true)
+		}
+
+		if len(recoveryDNS) > 0 && selfV4 != "" && (scopedHost == "" || magicHost == "") {
+			var bareZones []string
+			var seedLabels []string
+			if scopedHost != "" {
+				if first, _, ok := strings.Cut(scopedHost, "."); ok && first != "" {
+					seedLabels = appendUniqueString(seedLabels, first)
+				}
+			}
+			if magicHost != "" {
+				if first, _, ok := strings.Cut(magicHost, "."); ok && first != "" {
+					seedLabels = appendUniqueString(seedLabels, first)
+				}
+			}
+			if magicHost == "" {
+				if z := cleanDomainLabel(n.MagicDNSDomain); z != "" && IsBareOverlayZone(z) && z != "ts.net" && z != "local" {
+					bareZones = appendUniqueString(bareZones, z)
+				}
+			}
+			if scopedHost == "" {
+				if z := cleanDomainLabel(n.ScopedDomain); z != "" && isBareScopedMyGoZone(z) && z != "mygo.internal" {
+					bareZones = appendUniqueString(bareZones, z)
+				}
+			}
+			jobs = append(jobs, recoverJob{
+				netID:      n.ID,
+				kind:       kind,
+				selfIPv4:   selfV4,
+				bareZones:  bareZones,
+				seedLabels: seedLabels,
+			})
+		}
+	}
+
+	if len(jobs) > 0 {
+		probeMu.RLock()
+		hostLabelFn := localHostLabelFn
+		probeMu.RUnlock()
+		osHostLabel := ""
+		if hostLabelFn != nil {
+			osHostLabel = hostLabelFn()
+		}
+
+		rctx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+		defer cancel()
+
+		type recoveredEntry struct {
+			domain string
+			kind   string
+			netID  string
+		}
+		var (
+			mu        sync.Mutex
+			wg        sync.WaitGroup
+			recovered []recoveredEntry
+		)
+		for _, job := range jobs {
+			wg.Add(1)
+			go func(j recoverJob) {
+				defer wg.Done()
+				seenDomain := map[string]bool{}
+				hostLabels := append([]string(nil), j.seedLabels...)
+				for _, dnsAddr := range recoveryDNS {
+					names, err := LookupPTRAt(rctx, dnsAddr, j.selfIPv4)
+					if err != nil || len(names) == 0 {
+						continue
+					}
+					foundVerified := false
+					for _, fqdn := range names {
+						if strings.HasSuffix(fqdn, ".local") || isBareScopedMyGoZone(fqdn) {
+							continue
+						}
+						if !verifyDirectHostMatch(rctx, dnsAddr, fqdn, j.selfIPv4) {
+							continue
+						}
+						foundVerified = true
+						seenDomain[fqdn] = true
+						dk := overlayDomainKind(fqdn, j.kind)
+						mu.Lock()
+						recovered = append(recovered, recoveredEntry{domain: fqdn, kind: dk, netID: j.netID})
+						mu.Unlock()
+						if first, _, ok := strings.Cut(fqdn, "."); ok && first != "" {
+							hostLabels = appendUniqueString(hostLabels, first)
+						}
+					}
+					if foundVerified {
+						break
+					}
+				}
+				if len(j.bareZones) == 0 {
+					return
+				}
+				if osHostLabel != "" {
+					hostLabels = appendUniqueString(hostLabels, osHostLabel)
+				}
+				for _, zone := range j.bareZones {
+					matchedZone := false
+					for _, lbl := range hostLabels {
+						cand := cleanHostDomain(lbl + "." + zone)
+						if cand == "" || isBareScopedMyGoZone(cand) {
+							continue
+						}
+						if seenDomain[cand] {
+							matchedZone = true
+							break
+						}
+						for _, dnsAddr := range recoveryDNS {
+							if verifyDirectHostMatch(rctx, dnsAddr, cand, j.selfIPv4) {
+								seenDomain[cand] = true
+								dk := overlayDomainKind(cand, j.kind)
+								mu.Lock()
+								recovered = append(recovered, recoveredEntry{domain: cand, kind: dk, netID: j.netID})
+								mu.Unlock()
+								matchedZone = true
+								break
+							}
+						}
+						if matchedZone {
+							break
+						}
+					}
+				}
+			}(job)
+		}
+		wg.Wait()
+
+		for _, rec := range recovered {
+			upsert(AdvertisedEndpoint{
+				Addr:      net.JoinHostPort(rec.domain, port),
+				Kind:      rec.kind,
+				NetworkID: rec.netID,
+			}, true)
 		}
 	}
 
@@ -769,12 +1011,29 @@ func MergeBridgeStatus(eps []AdvertisedEndpoint, port string, st *bridge.Status)
 	return out
 }
 
-// DetectLocalEndpoints enumerates, filters, caches, and optionally enriches this
-// host's valid auto-discovered endpoints with authoritative bridge.Status overlays.
+// DetectLocalEndpoints enumerates, filters, caches, and enriches this host's
+// valid auto-discovered endpoints with authoritative bridge.Status overlays.
+// Notes: when hubStatus is nil, DetectLocalEndpoints performs a fast (250ms)
+// best-effort lookup against bridge.NewDefaultClient().Status so EasyTier MyGo
+// Fusion Mode overlays (whose real IPs and domains do not appear on OS
+// net.Interfaces) are discovered automatically.
 func DetectLocalEndpoints(ctx context.Context, port string, hubStatus *bridge.Status) []AdvertisedEndpoint {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if hubStatus == nil {
+		probeMu.RLock()
+		bfn := bridgeStatusProbeFn
+		probeMu.RUnlock()
+		if bfn != nil {
+			if st, err := bfn(ctx); err == nil && st != nil {
+				hubStatus = st
+			}
+		}
+	}
 	ifaces, err := currentInterfaceSnapshots()
 	if err != nil {
-		return MergeBridgeStatus(nil, port, hubStatus)
+		return mergeBridgeStatusWithContext(ctx, nil, port, hubStatus, nil)
 	}
 	fp := interfaceFingerprint(ifaces, port)
 	localCacheMu.Lock()
@@ -785,7 +1044,7 @@ func DetectLocalEndpoints(ctx context.Context, port string, hubStatus *bridge.St
 	localCacheMu.Unlock()
 
 	if base == nil {
-		pctx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
+		pctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 		defer cancel()
 		mesh := probeLocalMeshDomains(pctx, ifaces)
 		base = ClassifyInterfaces(ifaces, port, mesh)
@@ -796,25 +1055,35 @@ func DetectLocalEndpoints(ctx context.Context, port string, hubStatus *bridge.St
 		localCacheEndpoints = append([]AdvertisedEndpoint(nil), base...)
 		localCacheMu.Unlock()
 	}
-	return MergeBridgeStatus(base, port, hubStatus)
+	var fallbackDNS []string
+	if hubStatus != nil && hasFusionTUNInterface(ifaces) {
+		probeMu.RLock()
+		fallbackDNS = append([]string(nil), fusionDNSServers...)
+		probeMu.RUnlock()
+	}
+	return mergeBridgeStatusWithContext(ctx, base, port, hubStatus, fallbackDNS)
 }
 
 // LookupPTRAt executes a bounded pure-Go reverse DNS (PTR) lookup against a
 // specific local MagicDNS or Hub DNS server without touching the system resolver.
 func LookupPTRAt(ctx context.Context, dnsServer, ip string) ([]string, error) {
-	if strings.TrimSpace(dnsServer) == "" || net.ParseIP(strings.TrimSpace(ip)) == nil {
+	server := normalizeDNSServerAddr(dnsServer)
+	if server == "" || net.ParseIP(strings.TrimSpace(ip)) == nil {
 		return nil, errors.New("netaddr: invalid PTR lookup arguments")
 	}
-	lctx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lctx, cancel := context.WithTimeout(ctx, directDNSQueryTimeout)
 	defer cancel()
-	names, err := newDirectDNSResolver(dnsServer).LookupAddr(lctx, ip)
+	names, err := newDirectDNSResolver(server).LookupAddr(lctx, ip)
 	if err != nil {
 		return nil, err
 	}
 	var clean []string
 	seen := map[string]bool{}
 	for _, n := range names {
-		d := cleanDomainLabel(n)
+		d := cleanHostDomain(n)
 		if d != "" && !seen[d] {
 			seen[d] = true
 			clean = append(clean, d)
@@ -826,12 +1095,16 @@ func LookupPTRAt(ctx context.Context, dnsServer, ip string) ([]string, error) {
 // LookupHostAt resolves host directly against dnsServer (bypassing OS DNS and
 // proxy Fake-IP hijacking), filtering out Fake-IP, sentinel, and reserved results.
 func LookupHostAt(ctx context.Context, dnsServer, host string) ([]net.IP, error) {
-	if strings.TrimSpace(dnsServer) == "" || strings.TrimSpace(host) == "" {
+	server := normalizeDNSServerAddr(dnsServer)
+	if server == "" || strings.TrimSpace(host) == "" {
 		return nil, errors.New("netaddr: invalid direct host lookup arguments")
 	}
-	lctx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lctx, cancel := context.WithTimeout(ctx, directDNSQueryTimeout)
 	defer cancel()
-	addrs, err := newDirectDNSResolver(dnsServer).LookupIPAddr(lctx, host)
+	addrs, err := newDirectDNSResolver(server).LookupIPAddr(lctx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -848,29 +1121,38 @@ func LookupHostAt(ctx context.Context, dnsServer, host string) ([]net.IP, error)
 }
 
 // EnrichEndpointsByLocalPTR checks local Tailscale (100.100.100.100:53),
-// EasyTier (100.100.100.101:53), and any supplied extraDNS (e.g. Hub DNS) servers
-// for reverse PTR names of remote IP endpoints, verifying forward resolution
-// matches before appending SourceLocalPTR domain endpoints.
+// EasyTier (100.100.100.101:53), EasyTier MyGo unified DNS (100.100.100.53:53 /
+// 127.0.0.153:53 when Fusion TUN is active), and any supplied extraDNS (e.g.
+// Hub DNS) servers for reverse PTR names of remote IP endpoints, verifying
+// forward resolution matches before appending SourceLocalPTR domain endpoints.
 func EnrichEndpointsByLocalPTR(ctx context.Context, eps []Endpoint, extraDNS ...string) []Endpoint {
 	if len(eps) == 0 {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	probeMu.RLock()
 	tsDNS := tailscaleDNSServer
 	etDNS := easyTierDNSServer
+	fusionDNS := append([]string(nil), fusionDNSServers...)
 	override := dnsOverrideActive
+	bfn := bridgeStatusProbeFn
 	probeMu.RUnlock()
 
 	var cleanedExtra []string
 	for _, d := range extraDNS {
-		if s := strings.TrimSpace(d); s != "" {
-			cleanedExtra = append(cleanedExtra, s)
+		if s := normalizeDNSServerAddr(d); s != "" {
+			cleanedExtra = appendUniqueString(cleanedExtra, s)
 		}
 	}
 
-	hasTS, hasET := override, override
+	hasTS, hasET, hasFusion := override, override, false
 	if !override && len(cleanedExtra) == 0 {
 		if ifaces, err := currentInterfaceSnapshots(); err == nil {
+			if hasFusionTUNInterface(ifaces) {
+				hasFusion = true
+			}
 			for _, iface := range ifaces {
 				if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 					continue
@@ -890,6 +1172,20 @@ func EnrichEndpointsByLocalPTR(ctx context.Context, eps []Endpoint, extraDNS ...
 					if v4 := ipNet.IP.To4(); v4 != nil && IsCGNATIP(v4) && !IsInvalidProxyOrReservedIP(v4) {
 						hasTS = true
 					}
+				}
+			}
+		}
+		if hasFusion {
+			for _, d := range fusionDNS {
+				if s := normalizeDNSServerAddr(d); s != "" {
+					cleanedExtra = appendUniqueString(cleanedExtra, s)
+				}
+			}
+		}
+		if len(cleanedExtra) == 0 && bfn != nil {
+			if st, err := bfn(ctx); err == nil && st != nil {
+				if s := normalizeDNSServerAddr(st.DNSAddr); s != "" {
+					cleanedExtra = appendUniqueString(cleanedExtra, s)
 				}
 			}
 		}
@@ -922,29 +1218,13 @@ func EnrichEndpointsByLocalPTR(ctx context.Context, eps []Endpoint, extraDNS ...
 				return false
 			}
 			for _, fqdn := range names {
-				if !suffixCheck(fqdn) {
+				if isBareScopedMyGoZone(fqdn) || !suffixCheck(fqdn) {
 					continue
 				}
-				fwdIPs, ferr := LookupHostAt(ctx, dnsAddr, fqdn)
-				if ferr != nil {
+				if !verifyDirectHostMatch(ctx, dnsAddr, fqdn, ipStr) {
 					continue
 				}
-				matched := false
-				for _, fi := range fwdIPs {
-					if fv4 := fi.To4(); fv4 != nil && fv4.String() == ipStr {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					continue
-				}
-				resolvedKind := kind
-				if strings.HasSuffix(fqdn, ".ts.net") {
-					resolvedKind = KindTailscale
-				} else if strings.HasSuffix(fqdn, ".et.net") || strings.HasSuffix(fqdn, ".mygo.internal") {
-					resolvedKind = KindEasyTier
-				}
+				resolvedKind := overlayDomainKind(fqdn, kind)
 				if ep.Source != SourcePeerManual {
 					ep.Kind = resolvedKind
 				}
@@ -988,8 +1268,8 @@ func EnrichEndpointsByLocalPTR(ctx context.Context, eps []Endpoint, extraDNS ...
 
 // FilterRemoteEndpoints converts a remote peer's advertised endpoints into
 // sanitized Endpoint entries, discarding proxy Fake-IP, Easytier-MyGo sentinels,
-// reserved ranges, local-interface IP collisions, and remote loopback entries
-// (unless opts.AllowLoopback is explicitly true).
+// reserved ranges, bare overlay DNS zone suffixes, local-interface IP collisions,
+// and remote loopback entries (unless opts.AllowLoopback is explicitly true).
 // Notes: a 127.0.0.1 remote socket source is never treated as proof of same-host.
 func FilterRemoteEndpoints(in []AdvertisedEndpoint, opts FilterOptions) []Endpoint {
 	localIPs := opts.LocalIPs
@@ -999,7 +1279,7 @@ func FilterRemoteEndpoints(in []AdvertisedEndpoint, opts FilterOptions) []Endpoi
 	out := make([]Endpoint, 0, len(in))
 	for _, ae := range in {
 		norm := NormalizeAddress(ae.Addr, opts.DefaultPort)
-		if norm == "" || IsInvalidProxyOrReservedAddress(norm) {
+		if norm == "" || IsInvalidProxyOrReservedAddress(norm) || IsBareOverlayZone(norm) {
 			continue
 		}
 		host, _, err := net.SplitHostPort(norm)
@@ -1125,21 +1405,29 @@ func interfaceFingerprint(ifaces []InterfaceSnapshot, port string) string {
 	return port + "::" + strings.Join(parts, ";")
 }
 
+// isAdapterSep reports whether b is a token boundary delimiter in adapter names.
+func isAdapterSep(b byte) bool {
+	return b == ' ' || b == '-' || b == '_' || b == '(' || b == ')' || b == '.'
+}
+
 // matchAdapterToken matches an isolated adapter name token delimited by punctuation or digits.
 func matchAdapterToken(lower, tok string) bool {
-	if lower == tok {
-		return true
+	if tok == "" || len(lower) < len(tok) {
+		return false
 	}
-	if strings.HasPrefix(lower, tok) {
-		rest := lower[len(tok):]
-		if len(rest) > 0 && (rest[0] == '-' || rest[0] == '_' || rest[0] == ' ' || (rest[0] >= '0' && rest[0] <= '9')) {
+	for start := 0; start <= len(lower)-len(tok); {
+		idx := strings.Index(lower[start:], tok)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		leftOK := pos == 0 || isAdapterSep(lower[pos-1])
+		end := pos + len(tok)
+		rightOK := end == len(lower) || isAdapterSep(lower[end]) || (lower[end] >= '0' && lower[end] <= '9')
+		if leftOK && rightOK {
 			return true
 		}
-	}
-	for _, sep := range []string{" ", "-", "_", "(", ")"} {
-		if strings.Contains(lower, sep+tok+sep) || strings.HasSuffix(lower, sep+tok) {
-			return true
-		}
+		start = pos + 1
 	}
 	return false
 }
@@ -1195,7 +1483,20 @@ func isPointToPointTUN(iface InterfaceSnapshot, lower string) bool {
 	return strings.HasPrefix(lower, "utun") || strings.HasPrefix(lower, "tun") || strings.Contains(lower, "wintun")
 }
 
+// isMyGoInternalAddr reports whether addr's host is a MyGo DNS *.mygo.internal name.
+func isMyGoInternalAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	lh := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return strings.HasSuffix(lh, ".mygo.internal")
+}
+
 // endpointAdvertiseRank orders advertised endpoints from manual/LAN through overlay/WAN.
+// Universal overlay addresses (*.ts.net, *.et.net, SelfIPv4) always rank ahead of
+// *.mygo.internal scoped domains so standalone peers without EasyTier MyGo always
+// receive directly dialable Channel 3 endpoints even under maxAdvertisedEndpoints caps.
 func endpointAdvertiseRank(ep AdvertisedEndpoint, isDomain bool) int {
 	if ep.Manual {
 		return 0
@@ -1207,11 +1508,17 @@ func endpointAdvertiseRank(ep AdvertisedEndpoint, isDomain bool) int {
 		return 20
 	case KindTailscale:
 		if isDomain {
+			if isMyGoInternalAddr(ep.Addr) {
+				return 32
+			}
 			return 30
 		}
 		return 31
 	case KindEasyTier:
 		if isDomain {
+			if isMyGoInternalAddr(ep.Addr) {
+				return 42
+			}
 			return 40
 		}
 		return 41
@@ -1227,10 +1534,42 @@ func endpointAdvertiseRank(ep AdvertisedEndpoint, isDomain bool) int {
 	}
 }
 
-// cleanDomainLabel validates and lowercases a multi-label DNS hostname.
+// parseIPAllowZone parses an IP literal including optional IPv6 zone suffixes
+// (such as fe80::1%eth0), returning the zone-stripped net.IP or nil.
+func parseIPAllowZone(host string) net.IP {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip
+	}
+	if a, err := netip.ParseAddr(host); err == nil {
+		return a.WithZone("").AsSlice()
+	}
+	return nil
+}
+
+// isBareScopedMyGoZone reports whether host is "mygo.internal" or a 3-label
+// "<net>.mygo.internal" network zone rather than a 4-label "<host>.<net>.mygo.internal" FQDN.
+func isBareScopedMyGoZone(host string) bool {
+	s := strings.ToLower(strings.Trim(strings.TrimSpace(host), "."))
+	if s == "mygo.internal" {
+		return true
+	}
+	return strings.HasSuffix(s, ".mygo.internal") && len(strings.Split(s, ".")) < 4
+}
+
+// cleanHostDomain validates and lowercases a concrete multi-label host FQDN,
+// rejecting IP literals, invalid DNS syntax, and bare overlay DNS zone suffixes.
+func cleanHostDomain(raw string) string {
+	d := cleanDomainLabel(raw)
+	if d == "" || IsBareOverlayZone(d) {
+		return ""
+	}
+	return d
+}
+
+// cleanDomainLabel validates and lowercases a multi-label DNS name.
 func cleanDomainLabel(raw string) string {
 	s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), "."))
-	if s == "" || len(s) > 253 || net.ParseIP(s) != nil {
+	if s == "" || len(s) > 253 || parseIPAllowZone(s) != nil {
 		return ""
 	}
 	s = strings.ToLower(s)
@@ -1248,12 +1587,116 @@ func cleanDomainLabel(raw string) string {
 	return s
 }
 
+// normalizeDNSServerAddr normalizes raw into host:port, defaulting bare IP
+// literals (such as "100.100.100.53") to port 53.
+func normalizeDNSServerAddr(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if host, port, err := net.SplitHostPort(s); err == nil {
+		host = strings.TrimSpace(host)
+		port = strings.TrimSpace(port)
+		pn, perr := strconv.Atoi(port)
+		if host == "" || perr != nil || pn < 1 || pn > 65535 {
+			return ""
+		}
+		return net.JoinHostPort(host, strconv.Itoa(pn))
+	}
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	if ip := net.ParseIP(trimmed); ip != nil {
+		return net.JoinHostPort(ip.String(), "53")
+	}
+	return ""
+}
+
+// overlayDomainKind classifies a verified overlay FQDN into KindTailscale,
+// KindEasyTier, or fallback.
+func overlayDomainKind(fqdn, fallback string) string {
+	switch {
+	case strings.HasSuffix(fqdn, ".ts.net"):
+		return KindTailscale
+	case strings.HasSuffix(fqdn, ".et.net"), strings.HasSuffix(fqdn, ".mygo.internal"):
+		return KindEasyTier
+	default:
+		return fallback
+	}
+}
+
+// verifyDirectHostMatch resolves fqdn directly against dnsServer and reports
+// whether at least one valid returned IPv4 equals targetIPv4.
+func verifyDirectHostMatch(ctx context.Context, dnsServer, fqdn, targetIPv4 string) bool {
+	fwdIPs, err := LookupHostAt(ctx, dnsServer, fqdn)
+	if err != nil {
+		return false
+	}
+	for _, fi := range fwdIPs {
+		if fv4 := fi.To4(); fv4 != nil && fv4.String() == targetIPv4 {
+			return true
+		}
+	}
+	return false
+}
+
+// hasFusionTUNInterface reports whether any active non-proxy/non-bridge
+// interface carries Easytier-MyGo's Fusion TUN sentinel IP (100.100.100.2
+// or fd4d:7947:6f00::/48).
+func hasFusionTUNInterface(ifaces []InterfaceSnapshot) bool {
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimSpace(iface.Name))
+		if IsProxyTUNName(lower) || IsLocalVirtualBridgeName(lower) || isCellularInterface(iface, lower) {
+			continue
+		}
+		for _, ipNet := range iface.Addrs {
+			if ipNet.IP == nil {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(ipNet.IP)
+			if !ok {
+				continue
+			}
+			unmapped := addr.Unmap()
+			if unmapped == easyTierFusionTUNIPv4 || easyTierFusionIPv6Prefix.Contains(unmapped) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// defaultBridgeStatusProbe fetches bridge.Status with a fast 250ms timeout.
+func defaultBridgeStatusProbe(ctx context.Context) (*bridge.Status, error) {
+	bctx, cancel := context.WithTimeout(ctx, autoBridgeProbeTimeout)
+	defer cancel()
+	st, err := bridge.NewDefaultClient().Status(bctx)
+	if err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+// defaultLocalHostLabel returns the sanitized local OS hostname label for
+// forward-verified overlay domain recovery.
+func defaultLocalHostLabel() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	if dot := strings.IndexByte(h, '.'); dot > 0 {
+		h = h[:dot]
+	}
+	return sanitizeEasyTierHostname(h)
+}
+
 // newDirectDNSResolver creates a pure-Go resolver pinned to a single DNS server.
 func newDirectDNSResolver(dnsServer string) *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			d := &net.Dialer{Timeout: 300 * time.Millisecond}
+			d := &net.Dialer{Timeout: directDNSDialTimeout}
 			proto := "udp"
 			if strings.HasPrefix(network, "tcp") {
 				proto = "tcp"
@@ -1278,9 +1721,17 @@ func defaultSystemLookupIP(ctx context.Context, host string) ([]net.IP, error) {
 	return out, nil
 }
 
-// probeLocalMeshDomains probes local Tailscale MagicDNS, EasyTier MagicDNS, and
-// verified .local mDNS hostnames in parallel with bounded timeouts.
+// probeLocalMeshDomains probes local Tailscale MagicDNS, EasyTier MagicDNS,
+// EasyTier MyGo unified DNS (when Fusion TUN is active), and verified .local
+// mDNS hostnames in parallel with bounded timeouts.
 func probeLocalMeshDomains(ctx context.Context, ifaces []InterfaceSnapshot) MeshProbeResult {
+	return probeLocalMeshDomainsWithHub(ctx, ifaces, nil)
+}
+
+// probeLocalMeshDomainsWithHub probes local overlay MagicDNS resolvers,
+// EasyTier MyGo unified DNS (hubStatus.DNSAddr and 100.100.100.53:53 /
+// 127.0.0.153:53 when Fusion TUN is active), and verified .local mDNS in parallel.
+func probeLocalMeshDomainsWithHub(ctx context.Context, ifaces []InterfaceSnapshot, hubStatus *bridge.Status) MeshProbeResult {
 	res := MeshProbeResult{
 		TailscaleIPs: map[string]bool{},
 		EasyTierIPs:  map[string]bool{},
@@ -1288,6 +1739,7 @@ func probeLocalMeshDomains(ctx context.Context, ifaces []InterfaceSnapshot) Mesh
 	probeMu.RLock()
 	tsDNS := tailscaleDNSServer
 	etDNS := easyTierDNSServer
+	fusionDNS := append([]string(nil), fusionDNSServers...)
 	lookupIP := systemLookupIPFn
 	tsCLI := tailscaleCLIProbeFn
 	etCLI := easyTierCLIProbeFn
@@ -1300,6 +1752,7 @@ func probeLocalMeshDomains(ctx context.Context, ifaces []InterfaceSnapshot) Mesh
 	var virtualIPs []string
 	hasTailscaleHint := override
 	hasEasyTierHint := override
+	hasFusionTUN := hasFusionTUNInterface(ifaces)
 
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
@@ -1327,13 +1780,13 @@ func probeLocalMeshDomains(ctx context.Context, ifaces []InterfaceSnapshot) Mesh
 			}
 			s := ip.String()
 			if IsCGNATIP(ip) {
-				cgnatIPs = append(cgnatIPs, s)
+				cgnatIPs = appendUniqueString(cgnatIPs, s)
 				hasTailscaleHint = true
-				virtualIPs = append(virtualIPs, s)
+				virtualIPs = appendUniqueString(virtualIPs, s)
 			} else if p2p || hasMeshName {
 				ones, bits := ipNet.Mask.Size()
 				if !(bits == 32 && ones >= 30) && !(bits == 32 && ones >= 28 && ip[0] == 172 && ip[1] == 19) {
-					virtualIPs = append(virtualIPs, s)
+					virtualIPs = appendUniqueString(virtualIPs, s)
 				}
 			} else if ip.IsPrivate() {
 				lanIPs[s] = true
@@ -1341,8 +1794,76 @@ func probeLocalMeshDomains(ctx context.Context, ifaces []InterfaceSnapshot) Mesh
 		}
 	}
 
+	var mygoDNSAddrs []string
+	if hubStatus != nil {
+		if s := normalizeDNSServerAddr(hubStatus.DNSAddr); s != "" {
+			mygoDNSAddrs = appendUniqueString(mygoDNSAddrs, s)
+		}
+	}
+	if hasFusionTUN {
+		for _, d := range fusionDNS {
+			if s := normalizeDNSServerAddr(d); s != "" {
+				mygoDNSAddrs = appendUniqueString(mygoDNSAddrs, s)
+			}
+		}
+	}
+
+	var mygoOverlayIPs []string
+	for _, ip := range virtualIPs {
+		mygoOverlayIPs = appendUniqueString(mygoOverlayIPs, ip)
+	}
+	if hubStatus != nil {
+		for _, n := range hubStatus.Networks {
+			if !n.Connected {
+				continue
+			}
+			if ip := net.ParseIP(strings.TrimSpace(n.SelfIPv4)); ip != nil {
+				if v4 := ip.To4(); v4 != nil && !v4.IsLoopback() && !IsInvalidProxyOrReservedIP(v4) {
+					mygoOverlayIPs = appendUniqueString(mygoOverlayIPs, v4.String())
+				}
+			}
+		}
+	}
+
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+
+	if len(mygoDNSAddrs) > 0 && len(mygoOverlayIPs) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for _, ip := range mygoOverlayIPs {
+				for _, dnsAddr := range mygoDNSAddrs {
+					names, err := LookupPTRAt(ctx, dnsAddr, ip)
+					if err != nil || len(names) == 0 {
+						continue
+					}
+					found := false
+					for _, name := range names {
+						if strings.HasSuffix(name, ".local") || isBareScopedMyGoZone(name) {
+							continue
+						}
+						if !verifyDirectHostMatch(ctx, dnsAddr, name, ip) {
+							continue
+						}
+						mu.Lock()
+						if strings.HasSuffix(name, ".ts.net") {
+							res.TailscaleIPs[ip] = true
+							res.TailscaleDomains = appendUniqueString(res.TailscaleDomains, name)
+						} else {
+							res.EasyTierIPs[ip] = true
+							res.EasyTierDomains = appendUniqueString(res.EasyTierDomains, name)
+						}
+						mu.Unlock()
+						found = true
+					}
+					if found {
+						break
+					}
+				}
+			}
+		}()
+	}
 
 	if hasTailscaleHint && len(cgnatIPs) > 0 {
 		wg.Add(1)
@@ -1366,6 +1887,7 @@ func probeLocalMeshDomains(ctx context.Context, ifaces []InterfaceSnapshot) Mesh
 			}
 			if !foundTS && tsCLI != nil {
 				if domain, ips := tsCLI(ctx); domain != "" || len(ips) > 0 {
+					domain = cleanHostDomain(domain)
 					mu.Lock()
 					for _, ip := range ips {
 						res.TailscaleIPs[ip] = true
@@ -1390,7 +1912,7 @@ func probeLocalMeshDomains(ctx context.Context, ifaces []InterfaceSnapshot) Mesh
 					continue
 				}
 				for _, name := range names {
-					if !strings.HasSuffix(name, ".ts.net") && !strings.HasSuffix(name, ".local") {
+					if !strings.HasSuffix(name, ".ts.net") && !strings.HasSuffix(name, ".local") && !isBareScopedMyGoZone(name) {
 						mu.Lock()
 						res.EasyTierIPs[ip] = true
 						res.EasyTierDomains = appendUniqueString(res.EasyTierDomains, name)
@@ -1401,6 +1923,10 @@ func probeLocalMeshDomains(ctx context.Context, ifaces []InterfaceSnapshot) Mesh
 			}
 			if !foundET && etCLI != nil {
 				if domain, ips := etCLI(ctx); domain != "" || len(ips) > 0 {
+					domain = cleanHostDomain(domain)
+					if isBareScopedMyGoZone(domain) {
+						domain = ""
+					}
 					mu.Lock()
 					for _, ip := range ips {
 						res.EasyTierIPs[ip] = true
@@ -1418,7 +1944,7 @@ func probeLocalMeshDomains(ctx context.Context, ifaces []InterfaceSnapshot) Mesh
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			cand := cleanDomainLabel(mdnsHostFn(ctx))
+			cand := cleanHostDomain(mdnsHostFn(ctx))
 			if cand == "" || !strings.HasSuffix(cand, ".local") {
 				return
 			}
@@ -1492,16 +2018,21 @@ func probeTailscaleCLI(ctx context.Context) (string, []string) {
 	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
 		return "", nil
 	}
-	bin := findOptionalBinary("tailscale", []string{
+	extra := []string{
 		"/Applications/Tailscale.app/Contents/MacOS/Tailscale",
 		"/usr/local/bin/tailscale",
 		"/opt/homebrew/bin/tailscale",
 		`C:\Program Files\Tailscale\tailscale.exe`,
-	})
+		`C:\Program Files (x86)\Tailscale\tailscale.exe`,
+	}
+	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+		extra = append(extra, filepath.Join(localAppData, "Tailscale", "tailscale.exe"))
+	}
+	bin := findOptionalBinary("tailscale", extra)
 	if bin == "" {
 		return "", nil
 	}
-	cctx, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
+	cctx, cancel := context.WithTimeout(ctx, 550*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, "status", "--json")
 	hideCmdWindow(cmd)
@@ -1526,7 +2057,7 @@ func probeTailscaleCLI(ctx context.Context) (string, []string) {
 			}
 		}
 	}
-	return cleanDomainLabel(status.Self.DNSName), ips
+	return cleanHostDomain(status.Self.DNSName), ips
 }
 
 // probeEasyTierCLI reads EasyTier self hostname and IPv4 when MagicDNS PTR fails.
@@ -1534,14 +2065,19 @@ func probeEasyTierCLI(ctx context.Context) (string, []string) {
 	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
 		return "", nil
 	}
-	bin := findOptionalBinary("easytier-cli", []string{
+	extra := []string{
 		"/usr/local/bin/easytier-cli",
 		"/opt/homebrew/bin/easytier-cli",
-	})
+	}
+	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+		extra = append(extra, filepath.Join(localAppData, "easytier", "easytier-cli.exe"))
+	}
+	extra = append(extra, sharedEasyTierCLIPaths()...)
+	bin := findOptionalBinary("easytier-cli", extra)
 	if bin == "" {
 		return "", nil
 	}
-	cctx, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
+	cctx, cancel := context.WithTimeout(ctx, 550*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, "-o", "json", "node")
 	hideCmdWindow(cmd)
@@ -1578,7 +2114,52 @@ func probeEasyTierCLI(ctx context.Context) (string, []string) {
 			zone = strings.TrimPrefix(cz, "x.")
 		}
 	}
-	return cleanDomainLabel(host + "." + zone), ips
+	return cleanHostDomain(host + "." + zone), ips
+}
+
+// sharedEasyTierCLIPaths enumerates installed easytier-cli binaries inside the
+// shared per-user MyGo cores directory (newest version folder first).
+func sharedEasyTierCLIPaths() []string {
+	var baseDir string
+	cliName := "easytier-cli"
+	switch runtime.GOOS {
+	case "windows":
+		cliName = "easytier-cli.exe"
+		if base := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); base != "" {
+			baseDir = filepath.Join(base, "MyGo", "cores")
+		} else if dir, err := os.UserCacheDir(); err == nil && dir != "" {
+			baseDir = filepath.Join(dir, "MyGo", "cores")
+		}
+	case "darwin":
+		if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+			baseDir = filepath.Join(dir, "MyGo", "cores")
+		}
+	default:
+		if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+			baseDir = filepath.Join(xdg, "mygo", "cores")
+		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+			baseDir = filepath.Join(home, ".local", "share", "mygo", "cores")
+		}
+	}
+	if baseDir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		out = append(out, filepath.Join(baseDir, name, cliName))
+	}
+	return out
 }
 
 // sanitizeEasyTierHostname cleans an EasyTier node hostname into a DNS label.

@@ -19,7 +19,11 @@ func TestPeerEndpointsRankingAndEffective(t *testing.T) {
 			{Addr: "10.126.126.2:42891", Kind: netaddr.KindEasyTier, Source: netaddr.SourcePeerAuto, Reachable: true, RTTMs: 25, LastVerifiedAt: 100},
 			{Addr: "192.168.1.10:42891", Kind: netaddr.KindLAN, Source: netaddr.SourcePeerAuto, Reachable: true, RTTMs: 5, LastVerifiedAt: 100},
 			{Addr: "ddns.peer.net:42891", Kind: netaddr.KindManual, Source: netaddr.SourcePeerManual},
-			{Addr: "100.100.100.2:42891", Kind: netaddr.KindMesh, Source: netaddr.SourcePeerAuto}, // sentinel -> dropped
+			{Addr: "100.100.100.2:42891", Kind: netaddr.KindMesh, Source: netaddr.SourcePeerAuto},         // sentinel -> dropped
+			{Addr: "100.100.100.1:42891", Kind: netaddr.KindMesh, Source: netaddr.SourcePeerAuto},         // sentinel -> dropped
+			{Addr: "et.net:42891", Kind: netaddr.KindEasyTier, Source: netaddr.SourcePeerAuto},            // bare zone -> dropped
+			{Addr: "tail12345.ts.net:42891", Kind: netaddr.KindTailscale, Source: netaddr.SourcePeerAuto}, // bare zone -> dropped
+			{Addr: "mygo.internal:42891", Kind: netaddr.KindEasyTier, Source: netaddr.SourcePeerAuto},     // bare zone -> dropped
 		},
 	}
 

@@ -89,7 +89,7 @@ func (p PeerEndpoints) Ranked() []Candidate {
 		if norm == "" {
 			return
 		}
-		if c.Tier > TierLocalManual && netaddr.IsInvalidProxyOrReservedAddress(norm) {
+		if c.Tier > TierLocalManual && (netaddr.IsInvalidProxyOrReservedAddress(norm) || netaddr.IsBareOverlayZone(norm)) {
 			return
 		}
 		key := strings.ToLower(norm)
@@ -160,7 +160,7 @@ func (p PeerEndpoints) Ranked() []Candidate {
 	}
 
 	// Preserve a valid ActiveAddr fallback if not already represented.
-	if active := netaddr.NormalizeAddress(p.ActiveAddr, p.DefaultPort); active != "" && !netaddr.IsInvalidProxyOrReservedAddress(active) {
+	if active := netaddr.NormalizeAddress(p.ActiveAddr, p.DefaultPort); active != "" && !netaddr.IsInvalidProxyOrReservedAddress(active) && !netaddr.IsBareOverlayZone(active) {
 		appendUnique(Candidate{
 			Addr:   active,
 			Tier:   TierAuto,

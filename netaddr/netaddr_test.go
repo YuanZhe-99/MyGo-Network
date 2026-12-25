@@ -12,11 +12,14 @@ import (
 
 func TestEasyTierSentinelsAndFakeIP(t *testing.T) {
 	sentinels := []string{
+		"100.100.100.1",
 		"100.100.100.2",
 		"100.100.100.53",
 		"100.100.100.100",
 		"100.100.100.101",
 		"fd4d:7947:6f00::1",
+		"fd4d:7947:6f00::2",
+		"fd4d:7947:6f00:abcd::53",
 		"169.254.53.53",
 		"127.0.0.153",
 	}
@@ -37,6 +40,24 @@ func TestEasyTierSentinelsAndFakeIP(t *testing.T) {
 		ip := net.ParseIP(f)
 		if !IsFakeIP(ip) || !IsInvalidProxyOrReservedIP(ip) {
 			t.Errorf("expected Fake-IP %s to be blocked", f)
+		}
+	}
+
+	for _, ll := range []string{"169.254.1.2", "169.254.254.254", "fe80::1", "fe80::abcd:1234"} {
+		ip := net.ParseIP(ll)
+		if !IsInvalidProxyOrReservedIP(ip) {
+			t.Errorf("expected link-local IP %s to be blocked", ll)
+		}
+		if !IsInvalidProxyOrReservedAddress(net.JoinHostPort(ll, "42891")) {
+			t.Errorf("expected link-local addr %s:42891 to be blocked", ll)
+		}
+	}
+	for _, zoned := range []string{"[fe80::1%eth0]:42891", "[fe80::1%12]:42891"} {
+		if !IsInvalidProxyOrReservedAddress(zoned) {
+			t.Errorf("expected zoned link-local addr %s to be blocked", zoned)
+		}
+		if IsHostname(zoned) {
+			t.Errorf("zoned IPv6 %s should not be treated as a hostname", zoned)
 		}
 	}
 
@@ -331,6 +352,546 @@ func TestCellularInterfacesExcludedAndNoCarrierMagicDNSLeak(t *testing.T) {
 	case <-queries:
 		t.Fatal("cellular CGNAT interface leaked a MagicDNS UDP query")
 	default:
+	}
+}
+
+func TestIsBareOverlayZone(t *testing.T) {
+	cases := []struct {
+		host string
+		want bool
+	}{
+		// Bare zone suffixes MUST be rejected.
+		{host: "et.net", want: true},
+		{host: "ET.NET.", want: true},
+		{host: "et.net:42891", want: true},
+		{host: "ts.net", want: true},
+		{host: "tail12345.ts.net", want: true},
+		{host: "tail12345.ts.net.", want: true},
+		{host: "tail12345.ts.net:42891", want: true},
+		{host: "mygo.internal", want: true},
+		{host: "mygo.internal:42891", want: true},
+		{host: "local", want: true},
+		{host: "local:42891", want: true},
+		// Valid host FQDNs and IP literals MUST be allowed.
+		{host: "desk.et.net", want: false},
+		{host: "desk.et.net:42891", want: false},
+		{host: "desk.tail12345.ts.net", want: false},
+		{host: "desk.tail12345.ts.net:42891", want: false},
+		{host: "sub.desk.tail12345.ts.net", want: false},
+		{host: "desk.home.mygo.internal", want: false},
+		{host: "nas.mygo.internal", want: false},
+		{host: "studio.local", want: false},
+		{host: "example.com", want: false},
+		{host: "192.168.1.42:42891", want: false},
+		{host: "", want: false},
+	}
+	for _, tc := range cases {
+		if got := IsBareOverlayZone(tc.host); got != tc.want {
+			t.Errorf("IsBareOverlayZone(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}
+
+func TestLocalizedWindowsVirtualBridgeFiltering(t *testing.T) {
+	mustCIDR := func(s string) net.IPNet {
+		ip, n, err := net.ParseCIDR(s)
+		if err != nil {
+			t.Fatalf("ParseCIDR(%q): %v", s, err)
+		}
+		return net.IPNet{IP: ip, Mask: n.Mask}
+	}
+
+	blocked := []string{
+		"vEthernet (默认交换机)",
+		"vEthernet (Default Switch)",
+		"vEthernet (DockerNAT)",
+		"vEthernet (WSL (Hyper-V firewall))",
+		"vSwitch (Internal)",
+		"Hyper-V Virtual Ethernet Adapter",
+		"默认交换机",
+		"WSL",
+		"Windows Sandbox",
+		"multipass0",
+		"lima0",
+		"orbstack0",
+		"colima0",
+		"Parallels Shared Networking Adapter",
+		"Microsoft ISATAP Adapter",
+		"Teredo Tunneling Pseudo-Interface",
+		"Microsoft 6to4 Adapter",
+		"Microsoft IP-HTTPS Platform Interface",
+		"iphttpsinterface",
+		"WAN Miniport (IP)",
+		"Microsoft Kernel Debug Network Adapter (kdnic)",
+		"Bluetooth Network Connection",
+		"蓝牙网络连接",
+	}
+	for _, name := range blocked {
+		if !IsLocalVirtualBridgeName(name) {
+			t.Errorf("IsLocalVirtualBridgeName(%q) = false, want true", name)
+		}
+	}
+
+	allowed := []string{
+		"Ethernet",
+		"以太网",
+		"Wi-Fi",
+		"WLAN",
+		"本地连接",
+		"en0",
+		"eth0",
+		"tailscale0",
+		"EasyTier MyGo",
+		"mygo0",
+		"wg0",
+	}
+	for _, name := range allowed {
+		if IsLocalVirtualBridgeName(name) {
+			t.Errorf("IsLocalVirtualBridgeName(%q) = true, want false", name)
+		}
+	}
+
+	ifaces := []InterfaceSnapshot{
+		{Name: "vEthernet (默认交换机)", Flags: net.FlagUp | net.FlagBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustCIDR("172.25.16.1/20")}},
+		{Name: "vSwitch (Internal)", Flags: net.FlagUp | net.FlagBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustCIDR("172.28.0.1/24")}},
+		{Name: "WAN Miniport (IP)", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.IPNet{mustCIDR("10.0.99.1/24")}},
+		{Name: "Bluetooth Network Connection", Flags: net.FlagUp | net.FlagBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustCIDR("192.168.44.1/24")}},
+		{Name: "EasyTier MyGo", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []net.IPNet{mustCIDR("100.100.100.2/32"), mustCIDR("100.100.100.1/32"), mustCIDR("fd4d:7947:6f00::1/128")}},
+		{Name: "以太网", Flags: net.FlagUp | net.FlagBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustCIDR("192.168.1.42/24"), mustCIDR("169.254.88.9/16"), mustCIDR("fe80::1/64")}},
+	}
+	mesh := MeshProbeResult{
+		TailscaleDomains: []string{"tail12345.ts.net", "ts.net", "desk.tail12345.ts.net"},
+		EasyTierDomains:  []string{"et.net", "mygo.internal", "home.mygo.internal", "desk.et.net", "desk.home.mygo.internal"},
+		MDNSHostname:     "local",
+	}
+
+	got := ClassifyInterfaces(ifaces, "42891", mesh)
+	want := []string{
+		"192.168.1.42:42891",
+		"desk.tail12345.ts.net:42891",
+		"desk.et.net:42891",
+		"desk.home.mygo.internal:42891",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ClassifyInterfaces got %+v, want %v", got, want)
+	}
+	for i, w := range want {
+		if got[i].Addr != w {
+			t.Errorf("got[%d] = %+v, want %q", i, got[i], w)
+		}
+	}
+}
+
+func TestFusionModeAutoBridgeAndPTRRecovery(t *testing.T) {
+	mustCIDR := func(s string) net.IPNet {
+		ip, n, err := net.ParseCIDR(s)
+		if err != nil {
+			t.Fatalf("ParseCIDR(%q): %v", s, err)
+		}
+		return net.IPNet{IP: ip, Mask: n.Mask}
+	}
+
+	dnsAddr, stopDNS := startMockDNSServer(t, map[string][]string{
+		// EasyTier IPv4 PTR + forward A for both scoped and legacy et.net domains.
+		"PTR:5.126.126.10.in-addr.arpa.": {"desk.home.mygo.internal.", "et.net."},
+		"A:desk.home.mygo.internal.":     {"10.126.126.5"},
+		"A:desk.et.net.":                 {"10.126.126.5"},
+		// Tailscale IPv4 PTR + forward A (also includes a bare zone that must be ignored).
+		"PTR:9.10.80.100.in-addr.arpa.": {"tail12345.ts.net.", "desk.tail12345.ts.net."},
+		"A:desk.tail12345.ts.net.":      {"100.80.10.9"},
+		// Tailscale IPv4 without PTR (older Easytier-MyGo v0.8.1 behavior), recoverable via bare zone + host label.
+		"A:mybox.tail99999.ts.net.":      {"100.80.10.19"},
+		"A:mybox.work.mygo.internal.":    {"100.80.10.19"},
+		"A:spoof.tail99999.ts.net.":      {"100.80.10.99"},
+		"PTR:8.126.126.10.in-addr.arpa.": {"peer.home.mygo.internal."},
+		"A:peer.home.mygo.internal.":     {"10.126.126.8"},
+	})
+	defer stopDNS()
+
+	// Verify LookupPTRAt drops bare overlay zone suffixes directly.
+	ptrs, err := LookupPTRAt(context.Background(), dnsAddr, "100.80.10.9")
+	if err != nil || len(ptrs) != 1 || ptrs[0] != "desk.tail12345.ts.net" {
+		t.Fatalf("LookupPTRAt bare-zone filter got %v, err=%v", ptrs, err)
+	}
+
+	fusionIfaces := []InterfaceSnapshot{
+		{Name: "以太网", Flags: net.FlagUp | net.FlagBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustCIDR("192.168.1.42/24"), mustCIDR("169.254.22.33/16")}},
+		{Name: "vEthernet (默认交换机)", Flags: net.FlagUp | net.FlagBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustCIDR("172.25.16.1/20")}},
+		{Name: "EasyTier MyGo", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []net.IPNet{mustCIDR("100.100.100.2/32"), mustCIDR("fd4d:7947:6f00::1/128")}},
+	}
+
+	probeMu.Lock()
+	origSnap := localInterfacesSnapFn
+	origProv := interfaceProviderFn
+	origBridge := bridgeStatusProbeFn
+	origFusionDNS := fusionDNSServers
+	origTSDNS, origETDNS := tailscaleDNSServer, easyTierDNSServer
+	origHostLabel := localHostLabelFn
+	origTSCLI, origETCLI, origMDNS := tailscaleCLIProbeFn, easyTierCLIProbeFn, localMDNSHostnameFn
+	localInterfacesSnapFn = func() ([]InterfaceSnapshot, error) { return fusionIfaces, nil }
+	interfaceProviderFn = nil
+	fusionDNSServers = []string{dnsAddr}
+	// Simulate Tailscale Quad100 and EasyTier MagicDNS being OFF in Fusion Mode.
+	tailscaleDNSServer = "127.0.0.1:1"
+	easyTierDNSServer = "127.0.0.1:1"
+	localHostLabelFn = func() string { return "mybox" }
+	tailscaleCLIProbeFn = nil
+	easyTierCLIProbeFn = nil
+	localMDNSHostnameFn = nil
+	bridgeStatusProbeFn = func(context.Context) (*bridge.Status, error) {
+		return &bridge.Status{
+			Protocol:  bridge.Protocol,
+			Dataplane: bridge.DataplaneTUN,
+			DNSAddr:   dnsAddr,
+			Networks: []bridge.NetworkStatus{
+				{
+					ID:             "ts-1",
+					Kind:           "tailscale",
+					Connected:      true,
+					SelfIPv4:       "100.80.10.9",
+					MagicDNSDomain: "tail12345.ts.net", // bare 3-label zone from older daemon
+				},
+				{
+					ID:             "et-1",
+					Kind:           "easytier",
+					Connected:      true,
+					SelfIPv4:       "10.126.126.5",
+					MagicDNSDomain: "et.net",             // bare 2-label zone from older daemon
+					ScopedDomain:   "home.mygo.internal", // bare 3-label network zone from older daemon
+				},
+			},
+		}, nil
+	}
+	probeMu.Unlock()
+	InvalidateLocalCache()
+	defer func() {
+		probeMu.Lock()
+		localInterfacesSnapFn = origSnap
+		interfaceProviderFn = origProv
+		bridgeStatusProbeFn = origBridge
+		fusionDNSServers = origFusionDNS
+		tailscaleDNSServer, easyTierDNSServer = origTSDNS, origETDNS
+		localHostLabelFn = origHostLabel
+		tailscaleCLIProbeFn, easyTierCLIProbeFn, localMDNSHostnameFn = origTSCLI, origETCLI, origMDNS
+		probeMu.Unlock()
+		InvalidateLocalCache()
+	}()
+
+	t.Run("DetectLocalEndpoints auto-bridge and PTR recovery", func(t *testing.T) {
+		got := DetectLocalEndpoints(context.Background(), "42891", nil)
+		has := map[string]AdvertisedEndpoint{}
+		for _, ep := range got {
+			has[ep.Addr] = ep
+		}
+		for _, want := range []string{
+			"192.168.1.42:42891",
+			"desk.tail12345.ts.net:42891",
+			"100.80.10.9:42891",
+			"desk.et.net:42891",
+			"desk.home.mygo.internal:42891",
+			"10.126.126.5:42891",
+		} {
+			if _, ok := has[want]; !ok {
+				t.Errorf("DetectLocalEndpoints missing %q in %+v", want, got)
+			}
+		}
+		for _, bad := range []string{
+			"100.100.100.2:42891",
+			"172.25.16.1:42891",
+			"169.254.22.33:42891",
+			"et.net:42891",
+			"tail12345.ts.net:42891",
+			"home.mygo.internal:42891",
+			"mygo.internal:42891",
+		} {
+			if _, leaked := has[bad]; leaked {
+				t.Errorf("DetectLocalEndpoints leaked forbidden endpoint %q in %+v", bad, got)
+			}
+		}
+	})
+
+	t.Run("MergeBridgeStatus bare-zone forward recovery without PTR", func(t *testing.T) {
+		st := &bridge.Status{
+			DNSAddr: dnsAddr,
+			Networks: []bridge.NetworkStatus{
+				{
+					ID:             "ts-v081",
+					Kind:           "tailscale",
+					Connected:      true,
+					SelfIPv4:       "100.80.10.19",
+					MagicDNSDomain: "tail99999.ts.net",
+					ScopedDomain:   "work.mygo.internal",
+				},
+			},
+		}
+		got := MergeBridgeStatus(nil, "42891", st)
+		has := map[string]AdvertisedEndpoint{}
+		for _, ep := range got {
+			has[ep.Addr] = ep
+		}
+		for _, want := range []string{
+			"mybox.tail99999.ts.net:42891",
+			"mybox.work.mygo.internal:42891",
+			"100.80.10.19:42891",
+		} {
+			if _, ok := has[want]; !ok {
+				t.Errorf("MergeBridgeStatus missing recovered %q in %+v", want, got)
+			}
+		}
+		for _, bad := range []string{"tail99999.ts.net:42891", "work.mygo.internal:42891"} {
+			if _, leaked := has[bad]; leaked {
+				t.Errorf("MergeBridgeStatus leaked bare zone %q", bad)
+			}
+		}
+	})
+
+	t.Run("EnrichEndpointsByLocalPTR auto-probes Fusion 100.100.100.53 via 100.100.100.2 TUN", func(t *testing.T) {
+		enriched := EnrichEndpointsByLocalPTR(context.Background(), []Endpoint{
+			{Addr: "100.80.10.9:42891", Kind: KindMesh, Source: SourcePeerAuto},
+			{Addr: "10.126.126.8:42891", Kind: KindMesh, Source: SourcePeerAuto},
+		})
+		has := map[string]Endpoint{}
+		for _, ep := range enriched {
+			has[ep.Addr] = ep
+		}
+		if ep, ok := has["desk.tail12345.ts.net:42891"]; !ok || ep.Kind != KindTailscale || ep.Source != SourceLocalPTR {
+			t.Errorf("expected Tailscale PTR enrichment via Fusion DNS, got %+v", enriched)
+		}
+		if ep, ok := has["peer.home.mygo.internal:42891"]; !ok || ep.Kind != KindEasyTier || ep.Source != SourceLocalPTR {
+			t.Errorf("expected EasyTier PTR enrichment via Fusion DNS, got %+v", enriched)
+		}
+		if _, leaked := has["tail12345.ts.net:42891"]; leaked {
+			t.Errorf("bare zone leaked into EnrichEndpointsByLocalPTR: %+v", enriched)
+		}
+	})
+
+	t.Run("probeLocalMeshDomains probes Fusion DNS when 100.100.100.2 is present", func(t *testing.T) {
+		ifacesWithOverlay := append([]InterfaceSnapshot{}, fusionIfaces...)
+		ifacesWithOverlay = append(ifacesWithOverlay,
+			InterfaceSnapshot{Name: "utun4", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []net.IPNet{mustCIDR("100.80.10.9/32")}},
+			InterfaceSnapshot{Name: "utun5", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []net.IPNet{mustCIDR("10.126.126.5/24")}},
+		)
+		res := probeLocalMeshDomains(context.Background(), ifacesWithOverlay)
+		if !res.TailscaleIPs["100.80.10.9"] || len(res.TailscaleDomains) != 1 || res.TailscaleDomains[0] != "desk.tail12345.ts.net" {
+			t.Errorf("unexpected Tailscale Fusion probe result: %+v", res)
+		}
+		if !res.EasyTierIPs["10.126.126.5"] || len(res.EasyTierDomains) != 1 || res.EasyTierDomains[0] != "desk.home.mygo.internal" {
+			t.Errorf("unexpected EasyTier Fusion probe result: %+v", res)
+		}
+	})
+}
+
+func TestNormalizeEndpointsAndFilterPurgeStaleInvalidEntries(t *testing.T) {
+	staleAndValid := []Endpoint{
+		// Stale invalid IPs & sentinels that MUST be purged.
+		{Addr: "100.100.100.1:42891", Kind: KindMesh, Source: SourcePeerAuto},
+		{Addr: "100.100.100.2:42891", Kind: KindMesh, Source: SourcePeerAuto},
+		{Addr: "100.100.100.53:42891", Kind: KindMesh, Source: SourcePeerAuto},
+		{Addr: "100.100.100.100:42891", Kind: KindMesh, Source: SourcePeerAuto},
+		{Addr: "100.100.100.101:42891", Kind: KindMesh, Source: SourcePeerAuto},
+		{Addr: "127.0.0.153:42891", Kind: KindMesh, Source: SourcePeerAuto},
+		{Addr: "169.254.53.53:42891", Kind: KindMesh, Source: SourcePeerAuto},
+		{Addr: "[fd4d:7947:6f00::1]:42891", Kind: KindMesh, Source: SourcePeerAuto},
+		{Addr: "[fd4d:7947:6f00::42]:42891", Kind: KindMesh, Source: SourcePeerAuto},
+		{Addr: "198.18.0.5:42891", Kind: KindLAN, Source: SourcePeerAuto},
+		{Addr: "169.254.10.20:42891", Kind: KindLAN, Source: SourcePeerAuto},
+		{Addr: "[fe80::1]:42891", Kind: KindLAN, Source: SourcePeerAuto},
+		{Addr: "[fe80::1%eth0]:42891", Kind: KindLAN, Source: SourcePeerAuto},
+		// Stale bare overlay DNS zones that MUST be purged.
+		{Addr: "et.net:42891", Kind: KindEasyTier, Source: SourcePeerAuto},
+		{Addr: "ts.net:42891", Kind: KindTailscale, Source: SourcePeerAuto},
+		{Addr: "tail12345.ts.net:42891", Kind: KindTailscale, Source: SourcePeerAuto},
+		{Addr: "mygo.internal:42891", Kind: KindEasyTier, Source: SourcePeerAuto},
+		{Addr: "local:42891", Kind: KindMDNS, Source: SourcePeerAuto},
+		// Valid endpoints that MUST survive.
+		{Addr: "192.168.1.50:42891", Kind: KindLAN, Source: SourcePeerAuto},
+		{Addr: "studio.local:42891", Kind: KindMDNS, Source: SourcePeerAuto},
+		{Addr: "nas.tail12345.ts.net:42891", Kind: KindTailscale, Source: SourcePeerAuto},
+		{Addr: "nas.et.net:42891", Kind: KindEasyTier, Source: SourcePeerAuto},
+		{Addr: "nas.home.mygo.internal:42891", Kind: KindEasyTier, Source: SourcePeerAuto},
+		{Addr: "100.80.10.9:42891", Kind: KindTailscale, Source: SourcePeerAuto},
+		{Addr: "10.126.126.5:42891", Kind: KindEasyTier, Source: SourcePeerAuto},
+	}
+
+	got := NormalizeEndpoints(staleAndValid)
+	want := []string{
+		"192.168.1.50:42891",
+		"studio.local:42891",
+		"nas.tail12345.ts.net:42891",
+		"nas.et.net:42891",
+		"nas.home.mygo.internal:42891",
+		"100.80.10.9:42891",
+		"10.126.126.5:42891",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("NormalizeEndpoints got %+v (len %d), want %v (len %d)", got, len(got), want, len(want))
+	}
+	for i, w := range want {
+		if got[i].Addr != w {
+			t.Errorf("got[%d] = %+v, want %q", i, got[i], w)
+		}
+	}
+
+	// Verify FilterRemoteEndpoints also rejects bare zones and new sentinels.
+	adv := make([]AdvertisedEndpoint, len(staleAndValid))
+	for i, ep := range staleAndValid {
+		adv[i] = AdvertisedEndpoint{Addr: ep.Addr, Kind: ep.Kind}
+	}
+	filtered := FilterRemoteEndpoints(adv, FilterOptions{LocalIPs: map[string]bool{}})
+	if len(filtered) != len(want) {
+		t.Fatalf("FilterRemoteEndpoints got %+v (len %d), want len %d", filtered, len(filtered), len(want))
+	}
+}
+
+func TestNormalizeDNSServerAddr(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"100.100.100.53", "100.100.100.53:53"},
+		{"127.0.0.153:53", "127.0.0.153:53"},
+		{"127.0.0.1:53535", "127.0.0.1:53535"},
+		{"fd4d:7947:6f00::53", "[fd4d:7947:6f00::53]:53"},
+		{"[::1]:5353", "[::1]:5353"},
+		{"", ""},
+		{"not-an-ip", ""},
+		{"127.0.0.1:0", ""},
+	}
+	for _, tc := range cases {
+		if got := normalizeDNSServerAddr(tc.in); got != tc.want {
+			t.Errorf("normalizeDNSServerAddr(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestAsymmetricChannel1HostWithChannel3StandalonePeer(t *testing.T) {
+	mustCIDR := func(s string) net.IPNet {
+		ip, n, err := net.ParseCIDR(s)
+		if err != nil {
+			t.Fatalf("ParseCIDR(%q): %v", s, err)
+		}
+		return net.IPNet{IP: ip, Mask: n.Mask}
+	}
+
+	dnsAddr, stopDNS := startMockDNSServer(t, map[string][]string{
+		"A:custom-rig.et.net.": {"10.126.126.5"},
+	})
+	defer stopDNS()
+
+	hostIfaces := []InterfaceSnapshot{
+		{Name: "Ethernet", Flags: net.FlagUp | net.FlagBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustCIDR("192.168.1.42/24")}},
+		{Name: "EasyTier MyGo", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []net.IPNet{mustCIDR("100.100.100.2/32"), mustCIDR("fd4d:7947:6f00::1/128")}},
+	}
+
+	probeMu.Lock()
+	origSnap := localInterfacesSnapFn
+	origProv := interfaceProviderFn
+	origFusionDNS := fusionDNSServers
+	origMDNS := localMDNSHostnameFn
+	origLookup := systemLookupIPFn
+	origHostLabel := localHostLabelFn
+	localInterfacesSnapFn = func() ([]InterfaceSnapshot, error) { return hostIfaces, nil }
+	interfaceProviderFn = nil
+	fusionDNSServers = []string{dnsAddr}
+	localMDNSHostnameFn = func(context.Context) string { return "custom-rig.local" }
+	systemLookupIPFn = func(_ context.Context, host string) ([]net.IP, error) {
+		if host == "custom-rig.local" {
+			return []net.IP{net.ParseIP("192.168.1.42")}, nil
+		}
+		return nil, net.ErrClosed
+	}
+	localHostLabelFn = func() string { return "different-os-host" }
+	probeMu.Unlock()
+	InvalidateLocalCache()
+	defer func() {
+		probeMu.Lock()
+		localInterfacesSnapFn = origSnap
+		interfaceProviderFn = origProv
+		fusionDNSServers = origFusionDNS
+		localMDNSHostnameFn = origMDNS
+		systemLookupIPFn = origLookup
+		localHostLabelFn = origHostLabel
+		probeMu.Unlock()
+		InvalidateLocalCache()
+	}()
+
+	// Host A runs EasyTier MyGo (Channel 1) connected to Tailscale + EasyTier.
+	// Even with ScopedDomain populated, Channel 3 MUST still broadcast universal
+	// SelfIPv4 + *.ts.net + *.et.net alongside LAN + .local so standalone Peer B
+	// (without EasyTier MyGo) can dial Host A directly.
+	hubStatus := &bridge.Status{
+		Protocol:  bridge.Protocol,
+		Dataplane: bridge.DataplaneTUN,
+		DNSAddr:   dnsAddr,
+		Networks: []bridge.NetworkStatus{
+			{
+				ID:             "ts-1",
+				Kind:           "tailscale",
+				Connected:      true,
+				SelfIPv4:       "100.80.10.9",
+				MagicDNSDomain: "custom-rig.tail12345.ts.net",
+				ScopedDomain:   "custom-rig.tsnet.mygo.internal",
+			},
+			{
+				ID:             "et-1",
+				Kind:           "easytier",
+				Connected:      true,
+				SelfIPv4:       "10.126.126.5",
+				MagicDNSDomain: "et.net", // bare zone -> recovered to custom-rig.et.net via scopedHost label
+				ScopedDomain:   "custom-rig.home.mygo.internal",
+			},
+		},
+	}
+
+	hostAdv := DetectLocalEndpoints(context.Background(), "42891", hubStatus)
+	pos := map[string]int{}
+	for i, ep := range hostAdv {
+		pos[ep.Addr] = i
+	}
+	for _, want := range []string{
+		"192.168.1.42:42891",
+		"custom-rig.local:42891",
+		"custom-rig.tail12345.ts.net:42891",
+		"100.80.10.9:42891",
+		"custom-rig.tsnet.mygo.internal:42891",
+		"custom-rig.et.net:42891",
+		"10.126.126.5:42891",
+		"custom-rig.home.mygo.internal:42891",
+	} {
+		if _, ok := pos[want]; !ok {
+			t.Fatalf("Channel 3 advertisement missing %q in %+v", want, hostAdv)
+		}
+	}
+	// Universal Channel 3 addresses MUST rank ahead of *.mygo.internal scoped names.
+	if !(pos["custom-rig.tail12345.ts.net:42891"] < pos["100.80.10.9:42891"] &&
+		pos["100.80.10.9:42891"] < pos["custom-rig.tsnet.mygo.internal:42891"]) {
+		t.Errorf("Tailscale universal endpoints did not outrank *.mygo.internal: %+v", hostAdv)
+	}
+	if !(pos["custom-rig.et.net:42891"] < pos["10.126.126.5:42891"] &&
+		pos["10.126.126.5:42891"] < pos["custom-rig.home.mygo.internal:42891"]) {
+		t.Errorf("EasyTier universal endpoints did not outrank *.mygo.internal: %+v", hostAdv)
+	}
+
+	// Standalone Peer B (no EasyTier MyGo) filters Host A's advertised list and
+	// receives all directly dialable LAN, .local, Tailscale, and EasyTier endpoints.
+	peerView := FilterRemoteEndpoints(hostAdv, FilterOptions{
+		LocalIPs: map[string]bool{"192.168.1.99": true, "100.80.10.2": true, "10.126.126.2": true},
+	})
+	peerHas := map[string]Endpoint{}
+	for _, ep := range peerView {
+		peerHas[ep.Addr] = ep
+	}
+	for _, want := range []string{
+		"192.168.1.42:42891",
+		"custom-rig.local:42891",
+		"custom-rig.tail12345.ts.net:42891",
+		"100.80.10.9:42891",
+		"custom-rig.et.net:42891",
+		"10.126.126.5:42891",
+	} {
+		if _, ok := peerHas[want]; !ok {
+			t.Errorf("standalone Peer B missing universal Channel 3 endpoint %q in %+v", want, peerView)
+		}
 	}
 }
 
