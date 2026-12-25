@@ -1,0 +1,20 @@
+{
+  "mobile": {
+    "id": "mygoNetworkBridge",
+    "android": {
+      "sources": [
+        "android/*.kt"
+      ],
+      "permissions": [
+        "ACCESS_NETWORK_STATE"
+      ],
+      "queries": [
+        "<package android:name=\"com.yuanzhe.easytiermygo\" />",
+        "<intent><action android:name=\"com.yuanzhe.mygo.action.IDENTITY_PROVIDER\" /></intent>"
+      ],
+      "application": [
+        "<provider android:name=\"dev.mygo.MyGoIdentityProvider\" android:authorities=\"${applicationId}.mygo.netid\" android:exported=\"true\" android:multiprocess=\"false\"><intent-filter><action android:name=\"com.yuanzhe.mygo.action.IDENTITY_PROVIDER\" /></intent-filter></provider>"
+      ]
+    }
+  }
+}

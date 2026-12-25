@@ -1,0 +1,36 @@
+# Architecture
+
+`MyGo-Network` provides headless peer-to-peer and overlay networking primitives shared across MyGo desktop and mobile applications on Windows, macOS, Linux, and Android. It never imports a GUI toolkit, `MyGo-UI`, or application business logic. Low-level filesystem safety, peer-credential verification, and bundle signing stay in `MyGo-Helper`; daemon state machines, OS VPN services, and user interfaces stay in consuming applications.
+
+## Module boundaries and licensing
+
+| Component | License | Role and Boundary |
+|---|---|---|
+| `MyGo-Helper` | MIT | `os.Root` atomic file operations (`fsutil`), local socket peer credentials (`localipc`), and manifest signatures (`bundlesig`). Contains zero networking or product domain concepts. |
+| `MyGo-Network` | MIT | Deterministic `4x4` `NodeID` addressing, non-reversible `NetKey` public IDs, `mygo-netbridge/v1` IPC client/server, standalone-vs-assistant arbitration, on-demand EasyTier core cache, proxy-clean interface discovery, 3-tier endpoint ranking, and SOCKS5/direct dialing. |
+| `Easytier-MyGo` | GPL-3.0 | Optional multi-engine EasyTier and Tailscale client acting as the **App Network Assistant**. Communicates with `MyGo-Network` consumers strictly across process boundaries over `mygo-netbridge/v1` IPC (`AF_UNIX` socket or Android Binder `Os.socketpair`). |
+| Sibling MyGo Apps | App-owned | Peer-to-peer MyGo apps embed the full 3-layer stack; client-only MyGo apps embed direct addressing plus optional App Network Assistant bridging without a standalone P2P engine. |
+
+## Identity and key separation
+
+`MyGo-Network` enforces a strict two-layer separation between deterministic device addressing and cryptographic authentication:
+
+- **Deterministic `4x4` `NodeID` (`nodeid`)**: A 64-bit (`8`-byte / `16`-lowercase-hex) identifier formatted in four groups of four hex digits (`e4a9 1c08 7b3d 2f10`) and derived via `HMAC-SHA256("mygo/node-id/v1", platform || "\x00" || canonical_os_fingerprint)[:8]`:
+  - **Windows**: `lower(trim(HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid)) + "\x00" + lower(systemBootVolumeSerialHex)` (falling back to `MachineGuid` only if the system volume query is unavailable). Produces the exact same `NodeID` in unprivileged user processes and `LocalSystem` services while distinguishing cloned OS images formatted onto different boot volumes.
+  - **Linux (`!android`)**: `lower(trim(/etc/machine-id))` (falling back to `/var/lib/dbus/machine-id`).
+  - **macOS**: `lower(trim(IOPlatformUUID)) + "\x00" + lower(trim(dataVolumeUUID))` from `/System/Volumes/Data` (falling back to `IOPlatformUUID`).
+  - **Android**: Resolved through `androidbridge` (`MyGoIdentityProvider`, `${applicationId}.mygo.netid`, discovered via intent action `com.yuanzhe.mygo.action.IDENTITY_PROVIDER`) using **Earliest-Timestamp Wins** consensus across installed official MyGo sibling APKs where all active `apkContentsSigners` match the SHA-256 certificate allowlist, persisted in `<filesDir>/mygo_node_id.json` bound to `self_android_id` so cross-device backup restores invalidate automatically.
+- **Cryptographic authentication keys remain random**: Consuming applications never derive private keys from `NodeID` or OS hardware identifiers. Each application authenticates peers with its own CSPRNG key material (`Ed25519` + `ML-DSA-65`, TLS 1.3 pinned certificates, ECDSA keystore keys, or `Easytier-MyGo`'s `<state>/computer.json` `Ed25519` challenge-response key). Knowing a machine's `MachineGuid` or `NodeID` never grants traffic-hijacking or impersonation capability.
+
+## Three-channel transport coordination
+
+Applications built on `MyGo-Network` combine up to three transport channels under one dialer without creating duplicate overlay meshes:
+
+1. **Optional App Network Assistant (`bridge`)**: Speaks `mygo-netbridge/v1` (newline-delimited JSON plus stream-hijacked SOCKS5/forwarding channels) to an installed `Easytier-MyGo` instance over `bridge.sock` on desktop (secured via `MyGo-Helper/localipc` for the active desktop user in both user-daemon and privileged-helper modes) or `BridgeService` Binder `Os.socketpair` descriptors on Android. The bridge exposes zero secrets (`network_secret`, raw TOML configs, `tailscaled.state`, private keys, and raw `NetKey` HMAC bytes never cross the socket) and grants no administrative mutation over routes, DNS, certificates, or exit nodes.
+2. **Deduplicated standalone EasyTier (`arbitrator`, `netkey`, `etcores`)**: Peer-to-peer apps compare `netkey.EasyTierKey(name, secret).PublicID()` (a non-reversible 32-hex digest under `"mygo-netkey-pub\x00"`) against `bridge.Status.Networks`. When the App Network Assistant already runs that network, `arbitrator.Arbitrator` returns `DelegatedToHub` so the app suspends its embedded `no_tun` engine; if the assistant disconnects, a 3-second debounce (`DefaultDisconnectDebounce`) smoothly promotes the app back to `RunStandalone`. On desktop, `etcores` downloads and SHA-256-verifies pinned official EasyTier archives (`v2.7.2`) strictly on demand into a shared per-user cache (`etcores.SharedDir()`).
+3. **Proxy-clean direct discovery (`netaddr`)**: Filters OS network interfaces (supplied directly on desktop or via `ConnectivityManager` snapshots on Android 11+) to discard proxy TUN adapters (Clash, Mihomo, Sing-box, Surge, Hiddify, V2Ray, Xray, Karing, FlClash, tiny `/30`–`/32` and `172.19.0.0/16` `/28+` tunnels), mobile cellular carrier CGNAT adapters (`rmnet`, `ccmni`, `pdp_ip`, `clat`, `wwan`), `198.18.0.0/15` Fake-IPs, local VM/container bridges (Docker, WSL, Hyper-V, VMware, VirtualBox, Waydroid), and EasyTier MyGo Fusion/DNS sentinel addresses (`100.100.100.2`, `100.100.100.53`, `100.100.100.100`, `100.100.100.101`, `fd4d:7947:6f00::1`, `169.254.53.53`, `127.0.0.153`). Enriches real LAN and external Tailscale/EasyTier interfaces via direct queries to `100.100.100.100:53`, `100.100.100.101:53`, Hub DNS, and verified `.local` mDNS, and never treats a `127.0.0.1` remote socket source address as proof of same-host identity.
+
+## Three-tier endpoint ranking and overlay-aware dialing
+
+- **Tiered selection (`endpoints`)**: Ranks peer candidates across `TierLocalManual` (Tier 1, local user override), `TierPeerManual` (Tier 2, peer-published WAN/DDNS endpoint), and `TierAuto` (Tier 3, App Network Assistant overlay IPs/scoped domains, standalone mesh IPs, verified LAN/mDNS). `ProbeParallel` races candidates concurrently with a `1500 ms` cross-tier grace window and a `150 ms` intra-tier grace window so lower-latency higher-priority paths win deterministically without stalling on dead addresses.
+- **Transparent TCP and UDP dialing (`dialer`)**: Blocks `198.18.0.0/15` Fake-IP resolution poisoning (`ErrFakeIPBlocked`), resolves `*.mygo.internal`, `*.ts.net`, and `*.et.net` directly against Hub DNS or device-local MagicDNS when system DNS is hijacked, and dials overlay destinations either directly over kernel TUN (`tun` / `android_vpn`) or through SOCKS5 `CONNECT` and `UDP ASSOCIATE` (`userspace_socks5` / `android_userspace`). Over portless stream transports (`bridge.proxy.socks5` on Unix sockets or Android `Os.socketpair` FDs), `UDP ASSOCIATE` switches seamlessly to length-prefixed RFC 1928 UDP frames in-band without opening any `127.0.0.1` TCP or UDP port.

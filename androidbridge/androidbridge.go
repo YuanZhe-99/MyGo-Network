@@ -1,0 +1,362 @@
+// Package androidbridge defines the cross-platform Go contracts, multi-keystore
+// SHA-256 certificate allowlist verification, Earliest-Timestamp-Wins NodeID
+// consensus bound to ANDROID_ID, Os.socketpair FD connection wrapping, and
+// Android 11+ ConnectivityManager interface conversion shared by Android MyGo apps.
+//
+// Companion Kotlin templates live under android/*.kt with mygo-plugin.json.
+// All Go files build cleanly with CGO_ENABLED=0 across desktop and Android targets.
+package androidbridge
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/YuanZhe-99/MyGo-Helper/fsutil"
+	"github.com/YuanZhe-99/MyGo-Network/bridge"
+	"github.com/YuanZhe-99/MyGo-Network/netaddr"
+	"github.com/YuanZhe-99/MyGo-Network/nodeid"
+)
+
+const (
+	// BridgeServiceAction is the Binder Intent action exported by Easytier-MyGo's BridgeService.
+	BridgeServiceAction = "com.yuanzhe.easytiermygo.action.MYGO_NETBRIDGE"
+	// BridgeServicePackage is the Android applicationId hosting Easytier-MyGo's BridgeService.
+	BridgeServicePackage = "com.yuanzhe.easytiermygo"
+	// BridgeServiceClass is the fully-qualified Android Service class hosting the App Network Assistant.
+	BridgeServiceClass = "com.yuanzhe.easytiermygo.BridgeService"
+	// IdentityProviderSuffix is appended to each official MyGo app's applicationId
+	// to form its MyGoIdentityProvider ContentProvider authority.
+	IdentityProviderSuffix = ".mygo.netid"
+	// IdentityProviderAction is the Intent action advertised by MyGoIdentityProvider
+	// so sibling official MyGo apps discover each other dynamically via PackageManager.
+	IdentityProviderAction = "com.yuanzhe.mygo.action.IDENTITY_PROVIDER"
+	// IdentityMethodGetNodeID is the ContentProvider.call method returning an app's NodeID consensus record.
+	IdentityMethodGetNodeID = "get_node_id"
+	// IdentityFileName is the local per-app NodeID consensus cache file stored in filesDir.
+	IdentityFileName = "mygo_node_id.json"
+)
+
+// officialPackages enumerates the built-in official sibling MyGo Android
+// applicationIds used as a static fallback alongside dynamic IdentityProviderAction discovery.
+var officialPackages = []string{
+	"com.yuanzhe.easytiermygo",
+	"com.yuanzhe.androfuse",
+	"com.yuanzhe.kyokai",
+	"com.yuanzhe.nextcloudmygo",
+}
+
+// OfficialPackages returns a defensive copy of the official MyGo Android package list.
+func OfficialPackages() []string {
+	return append([]string(nil), officialPackages...)
+}
+
+// CertAllowlist verifies Android APK signing certificate SHA-256 fingerprints
+// reported by PackageManager.GET_SIGNING_CERTIFICATES.
+type CertAllowlist struct {
+	pinned          map[string]struct{}
+	allowSameSigner bool
+}
+
+// NewCertAllowlist builds a CertAllowlist from official release signing SHA-256
+// fingerprints (colon-separated or bare 64-hex) and an optional debug same-signer flag.
+func NewCertAllowlist(releaseSHA256Hex []string, allowSameSigner bool) *CertAllowlist {
+	pinned := make(map[string]struct{}, len(releaseSHA256Hex))
+	for _, raw := range releaseSHA256Hex {
+		if norm, ok := NormalizeCertSHA256(raw); ok {
+			pinned[norm] = struct{}{}
+		}
+	}
+	return &CertAllowlist{
+		pinned:          pinned,
+		allowSameSigner: allowSameSigner,
+	}
+}
+
+// NormalizeCertSHA256 normalizes a SHA-256 certificate fingerprint (bare 64-hex
+// or colon-separated uppercase/lowercase hex) into 64 lowercase hex characters.
+func NormalizeCertSHA256(raw string) (string, bool) {
+	clean := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), ":", ""))
+	if len(clean) != 64 {
+		return "", false
+	}
+	if _, err := hex.DecodeString(clean); err != nil {
+		return "", false
+	}
+	return clean, true
+}
+
+// IsAuthorized reports whether every active signing certificate in
+// callerCertsSHA256 is valid and matches either the pinned official allowlist
+// or (when allowSameSigner is true) selfCertsSHA256. Fails closed on empty or
+// partially untrusted multi-signer caller certificate lists.
+func (a *CertAllowlist) IsAuthorized(callerCertsSHA256 []string, selfCertsSHA256 []string) bool {
+	if a == nil || len(callerCertsSHA256) == 0 {
+		return false
+	}
+	var selfSet map[string]struct{}
+	if a.allowSameSigner && len(selfCertsSHA256) > 0 {
+		selfSet = make(map[string]struct{}, len(selfCertsSHA256))
+		for _, s := range selfCertsSHA256 {
+			if norm, ok := NormalizeCertSHA256(s); ok {
+				selfSet[norm] = struct{}{}
+			}
+		}
+	}
+	for _, raw := range callerCertsSHA256 {
+		norm, ok := NormalizeCertSHA256(raw)
+		if !ok {
+			return false
+		}
+		_, pinnedOK := a.pinned[norm]
+		sameOK := false
+		if selfSet != nil {
+			_, sameOK = selfSet[norm]
+		}
+		if !pinnedOK && !sameOK {
+			return false
+		}
+	}
+	return true
+}
+
+// IdentityRecord is persisted in <filesDir>/mygo_node_id.json and bound to
+// self_android_id so restoring a cloud/device backup onto another phone
+// automatically invalidates stale cached IDs.
+type IdentityRecord struct {
+	NodeID        nodeid.NodeID `json:"node_id"`
+	SelfAndroidID string        `json:"self_android_id"`
+	CreatedAtMs   int64         `json:"created_at_ms"`
+	SourcePackage string        `json:"source_package,omitempty"`
+}
+
+// PeerIdentity represents one sibling MyGo app's verified NodeID consensus entry
+// returned by ContentProvider.call("get_node_id").
+type PeerIdentity struct {
+	Package     string        `json:"package"`
+	NodeID      nodeid.NodeID `json:"node_id"`
+	CreatedAtMs int64         `json:"created_at_ms"`
+}
+
+// ResolveIdentity runs Earliest-Timestamp-Wins NodeID consensus across the local
+// app's cached mygo_node_id.json and any installed official MyGo sibling apps.
+// Inputs: localDir is the app's private filesDir; selfAndroidID is Settings.Secure.ANDROID_ID;
+// selfPackage is this APK's package name; peers are verified sibling answers; nowMs is current UTC ms.
+// Returns: the winning IdentityRecord, persisted atomically to localDir/mygo_node_id.json.
+// Notes: A cached local record whose SelfAndroidID does not match selfAndroidID
+// (e.g. after cross-phone backup restore or factory reset) is discarded immediately.
+func ResolveIdentity(localDir, selfAndroidID, selfPackage string, peers []PeerIdentity, nowMs int64) (IdentityRecord, error) {
+	aid := strings.ToLower(strings.TrimSpace(selfAndroidID))
+	if aid == "" {
+		return IdentityRecord{}, fmt.Errorf("%w: empty self_android_id", nodeid.ErrUnavailable)
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UTC().UnixMilli()
+	}
+
+	path := ""
+	if strings.TrimSpace(localDir) != "" {
+		path = filepath.Join(localDir, IdentityFileName)
+	}
+
+	var localRec IdentityRecord
+	localValid := false
+	if path != "" {
+		if ok, err := fsutil.ReadJSON(path, &localRec); ok && err == nil {
+			if strings.EqualFold(strings.TrimSpace(localRec.SelfAndroidID), aid) &&
+				!localRec.NodeID.IsZero() && localRec.CreatedAtMs > 0 {
+				localRec.SelfAndroidID = aid
+				localValid = true
+			}
+		}
+	}
+
+	var best IdentityRecord
+	hasBest := false
+	consider := func(cand IdentityRecord) {
+		if cand.NodeID.IsZero() || cand.CreatedAtMs <= 0 {
+			return
+		}
+		if !hasBest ||
+			cand.CreatedAtMs < best.CreatedAtMs ||
+			(cand.CreatedAtMs == best.CreatedAtMs && cand.NodeID.Hex() < best.NodeID.Hex()) {
+			best = cand
+			hasBest = true
+		}
+	}
+
+	if localValid {
+		consider(localRec)
+	}
+	for _, p := range peers {
+		if p.NodeID.IsZero() || p.CreatedAtMs <= 0 {
+			continue
+		}
+		consider(IdentityRecord{
+			NodeID:        p.NodeID,
+			SelfAndroidID: aid,
+			CreatedAtMs:   p.CreatedAtMs,
+			SourcePackage: strings.TrimSpace(p.Package),
+		})
+	}
+
+	if !hasBest {
+		derived := nodeid.Derive("android", aid)
+		if derived.IsZero() {
+			return IdentityRecord{}, nodeid.ErrUnavailable
+		}
+		best = IdentityRecord{
+			NodeID:        derived,
+			SelfAndroidID: aid,
+			CreatedAtMs:   nowMs,
+			SourcePackage: strings.TrimSpace(selfPackage),
+		}
+	}
+
+	changed := !localValid ||
+		localRec.NodeID != best.NodeID ||
+		localRec.CreatedAtMs != best.CreatedAtMs ||
+		localRec.SelfAndroidID != best.SelfAndroidID ||
+		localRec.SourcePackage != best.SourcePackage
+	if path != "" && changed {
+		if err := fsutil.WriteJSON(path, best); err != nil {
+			return IdentityRecord{}, err
+		}
+	}
+	return best, nil
+}
+
+// LinkSnapshot represents one Android ConnectivityManager network link exported
+// from Kotlin on Android 11+ (targetSdk 36) where netlink enumeration is blocked.
+type LinkSnapshot struct {
+	Name         string   `json:"name"`
+	Up           bool     `json:"up"`
+	Loopback     bool     `json:"loopback"`
+	PointToPoint bool     `json:"point_to_point"`
+	HasHWAddr    bool     `json:"has_hw_addr"`
+	Cellular     bool     `json:"cellular,omitempty"`
+	CIDRs        []string `json:"cidrs"`
+}
+
+// ToInterfaceSnapshots converts Kotlin LinkSnapshot entries into netaddr.InterfaceSnapshot
+// values ready for netaddr.ClassifyInterfaces and proxy TUN / sentinel / cellular filtering.
+func ToInterfaceSnapshots(links []LinkSnapshot) []netaddr.InterfaceSnapshot {
+	out := make([]netaddr.InterfaceSnapshot, 0, len(links))
+	for _, l := range links {
+		var flags net.Flags
+		if l.Up {
+			flags |= net.FlagUp
+		}
+		if l.Loopback {
+			flags |= net.FlagLoopback
+		}
+		if l.PointToPoint && !l.Cellular {
+			flags |= net.FlagPointToPoint
+		} else if !l.Loopback {
+			flags |= net.FlagBroadcast
+		}
+		var addrs []net.IPNet
+		for _, cidr := range l.CIDRs {
+			cidr = strings.TrimSpace(cidr)
+			if cidr == "" {
+				continue
+			}
+			ip, ipNet, err := net.ParseCIDR(cidr)
+			if err != nil || ip == nil || ipNet == nil {
+				continue
+			}
+			addrs = append(addrs, net.IPNet{IP: ip, Mask: ipNet.Mask})
+		}
+		out = append(out, netaddr.InterfaceSnapshot{
+			Name:      strings.TrimSpace(l.Name),
+			Flags:     flags,
+			HasHWAddr: l.HasHWAddr,
+			Cellular:  l.Cellular,
+			Addrs:     addrs,
+		})
+	}
+	return out
+}
+
+// NativeProvider abstracts the Android Kotlin runtime hooks required to wire
+// NodeID consensus, Binder Os.socketpair bridge connections, and Android 11+ link snapshots.
+type NativeProvider interface {
+	// SelfAndroidID returns Settings.Secure.ANDROID_ID for this app.
+	SelfAndroidID() (string, error)
+	// QuerySiblingIdentities queries installed official MyGo siblings via MyGoIdentityProvider.
+	QuerySiblingIdentities(ctx context.Context) ([]PeerIdentity, error)
+	// OpenBridgeFD binds Easytier-MyGo's BridgeService and returns a detached AF_UNIX socketpair FD.
+	OpenBridgeFD(ctx context.Context) (int, error)
+	// LinkSnapshots returns active Android ConnectivityManager link properties.
+	LinkSnapshots() ([]LinkSnapshot, error)
+}
+
+var (
+	providerMu sync.RWMutex
+	provider   NativeProvider
+)
+
+// CurrentProvider returns the currently registered NativeProvider, or nil on desktop.
+func CurrentProvider() NativeProvider {
+	providerMu.RLock()
+	p := provider
+	providerMu.RUnlock()
+	return p
+}
+
+// RegisterNativeProvider installs p and wires nodeid, bridge, and netaddr hooks
+// so Android apps automatically use Earliest-Timestamp-Wins NodeID consensus,
+// Binder Os.socketpair hub IPC, and ConnectivityManager interface snapshots.
+// Side effects: updates global providers in nodeid, bridge, and netaddr.
+func RegisterNativeProvider(p NativeProvider, stateDir, selfPackage string) {
+	providerMu.Lock()
+	provider = p
+	providerMu.Unlock()
+
+	if p == nil {
+		nodeid.RegisterAndroidProvider(nil)
+		bridge.RegisterPlatformDialer(nil)
+		netaddr.RegisterInterfaceProvider(nil)
+		return
+	}
+
+	nodeid.RegisterAndroidProvider(func() (nodeid.NodeID, error) {
+		aid, err := p.SelfAndroidID()
+		if err != nil {
+			return nodeid.NodeID{}, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		peers, _ := p.QuerySiblingIdentities(ctx)
+		rec, err := ResolveIdentity(stateDir, aid, selfPackage, peers, time.Now().UTC().UnixMilli())
+		if err != nil {
+			return nodeid.NodeID{}, err
+		}
+		return rec.NodeID, nil
+	})
+
+	bridge.RegisterPlatformDialer(func(ctx context.Context) (net.Conn, error) {
+		fd, err := p.OpenBridgeFD(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return ConnFromFD(fd, "mygo-android-bridge")
+	})
+
+	netaddr.RegisterInterfaceProvider(func() ([]netaddr.InterfaceSnapshot, error) {
+		links, err := p.LinkSnapshots()
+		if err != nil {
+			return nil, err
+		}
+		return ToInterfaceSnapshots(links), nil
+	})
+}
+
+// ErrInvalidFD reports a negative or invalid file descriptor passed to ConnFromFD.
+var ErrInvalidFD = errors.New("androidbridge: invalid file descriptor")
