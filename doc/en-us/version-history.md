@@ -1,5 +1,12 @@
 # Version history
 
+## 0.1.3 (2026-12-25)
+
+- **Pre-populated official Android release certificate allowlist** (`androidbridge`): added `DefaultOfficialCertFingerprints()` and `NewOfficialCertAllowlist(...)` in Go alongside pre-initialized `DEFAULT_OFFICIAL_SHA256` (`init { registerOfficialFingerprints(*DEFAULT_OFFICIAL_SHA256) }`) in `androidbridge/android/MyGoCertAllowlist.kt`, embedding the verified active X.509 DER SHA-256 signing fingerprints of official MyGo Android release APKs.
+- **Dual sibling discovery and bidirectional Android `NodeID` convergence** (`androidbridge/android/MyGoIdentityProvider.kt`, `androidbridge/androidbridge.go`): combined `queryIntentContentProviders` with `getInstalledPackages(GET_PROVIDERS)` scanning exported `*.mygo.netid` authorities for OEM ROM resilience, added bidirectional `Earliest-Timestamp Wins` convergence (`caller_node_id`, `caller_created_at_ms`, `IdentityMaxFutureSkew` = 5 min) persisting converged records bound to each app's own `self_android_id` with an optional `MyGoIdentityConsensus.onConverged` callback, and avoided cross-process Binder deadlocks by releasing internal locks around IPC calls.
+- **Removed transitive `androidbridge/mygo-plugin.json`**: eliminated the empty-class transitive plugin manifest that broke `egoist/mygo` plugin scanning in Android builds importing `MyGo-Network/androidbridge`, and aligned bilingual docs (`README.md`, `user-guide.md`, `app-integration.md`, `architecture.md`, `platform-notes.md`, `functions/INDEX.md`).
+- Checked 2026-12-25: Go 1.27.5 / `MyGo-Helper` v0.1.0 / `golang.org/x/sys` v0.51.0 / EasyTier `etcores` pin v2.7.2.
+
 ## 0.1.2 (2026-12-25)
 
 - **Precomputed `PublicNetID` arbitration without crossing FFI with secrets** (`arbitrator`): added optional `NetworkConfig.PublicNetID` so isolated or FFI-backed cores (such as Rust engines holding `network_secret` inside an encrypted store) can pass precomputed non-reversible `netkey.PublicID()` digests directly to `Arbitrator.Evaluate` instead of exporting plaintext secrets across FFI boundaries.

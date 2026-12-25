@@ -2,10 +2,16 @@ package androidbridge
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net"
+	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/YuanZhe-99/MyGo-Network/netaddr"
 	"github.com/YuanZhe-99/MyGo-Network/nodeid"
@@ -53,6 +59,217 @@ func TestCertAllowlist(t *testing.T) {
 	strict := NewCertAllowlist([]string{officialA}, false)
 	if strict.IsAuthorized([]string{debugSelf}, []string{debugSelf}) {
 		t.Fatal("same-signer should be rejected when allowSameSigner is false")
+	}
+}
+
+func TestDefaultOfficialCertFingerprintsAndAllowlist(t *testing.T) {
+	fps := DefaultOfficialCertFingerprints()
+	if len(fps) != 4 {
+		t.Fatalf("expected 4 built-in official cert fingerprints, got %d: %v", len(fps), fps)
+	}
+	seen := make(map[string]struct{}, len(fps))
+	for _, fp := range fps {
+		norm, ok := NormalizeCertSHA256(fp)
+		if !ok || norm != fp {
+			t.Fatalf("fingerprint %q is not normalized 64-hex lowercase", fp)
+		}
+		if _, dup := seen[fp]; dup {
+			t.Fatalf("duplicate official fingerprint %q", fp)
+		}
+		seen[fp] = struct{}{}
+	}
+	if !slices.IsSorted(fps) {
+		t.Fatalf("expected DefaultOfficialCertFingerprints to be sorted: %v", fps)
+	}
+
+	// Verify defensive copy: mutating returned slice must not affect subsequent calls.
+	fps[0] = strings.Repeat("00", 32)
+	fresh := DefaultOfficialCertFingerprints()
+	if fresh[0] == fps[0] {
+		t.Fatal("DefaultOfficialCertFingerprints returned aliased backing array")
+	}
+
+	strictOfficial := NewOfficialCertAllowlist(false)
+	unknown := strings.Repeat("dd", 32)
+	debugSelf := strings.Repeat("ee", 32)
+	for _, fp := range fresh {
+		if !strictOfficial.IsAuthorized([]string{fp}, nil) {
+			t.Fatalf("official allowlist rejected built-in fingerprint %s", fp)
+		}
+		if !strictOfficial.IsAuthorized([]string{strings.ToUpper(fp)}, nil) {
+			t.Fatalf("official allowlist rejected uppercase built-in fingerprint %s", fp)
+		}
+		// Colon-separated format must also be authorized.
+		var colonParts []string
+		for i := 0; i < len(fp); i += 2 {
+			colonParts = append(colonParts, fp[i:i+2])
+		}
+		if !strictOfficial.IsAuthorized([]string{strings.Join(colonParts, ":")}, nil) {
+			t.Fatalf("official allowlist rejected colon-separated built-in fingerprint %s", fp)
+		}
+	}
+	if !strictOfficial.IsAuthorized([]string{fresh[0], fresh[1]}, nil) {
+		t.Fatal("expected multi-signer with all official certs to be authorized")
+	}
+	if strictOfficial.IsAuthorized([]string{fresh[0], unknown}, nil) {
+		t.Fatal("mixed official + unknown multi-signer must be rejected")
+	}
+	if strictOfficial.IsAuthorized([]string{unknown}, nil) {
+		t.Fatal("unknown cert must be rejected")
+	}
+	if strictOfficial.IsAuthorized([]string{debugSelf}, []string{debugSelf}) {
+		t.Fatal("same-signer must be rejected when allowSameSigner is false")
+	}
+
+	extra := strings.Repeat("99", 32)
+	extended := NewOfficialCertAllowlist(true, strings.ToUpper(extra))
+	if !extended.IsAuthorized([]string{fresh[0]}, nil) {
+		t.Fatal("extended official allowlist must authorize built-in certs")
+	}
+	if !extended.IsAuthorized([]string{extra}, nil) {
+		t.Fatal("extended official allowlist must authorize extra cert")
+	}
+	if !extended.IsAuthorized([]string{debugSelf}, []string{debugSelf}) {
+		t.Fatal("extended official allowlist with allowSameSigner=true must authorize self cert")
+	}
+	if extended.IsAuthorized([]string{extra, unknown}, []string{debugSelf}) {
+		t.Fatal("extended official allowlist must reject partially untrusted multi-signer")
+	}
+}
+
+func TestKotlinTemplateParityAndNoTransitivePluginManifest(t *testing.T) {
+	// androidbridge/mygo-plugin.json must not exist (empty class breaks egoist/mygo transitive scans).
+	if _, err := os.Stat("mygo-plugin.json"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("androidbridge/mygo-plugin.json must be absent, got stat err=%v", err)
+	}
+
+	certKtBytes, err := os.ReadFile(filepath.Join("android", "MyGoCertAllowlist.kt"))
+	if err != nil {
+		t.Fatalf("read MyGoCertAllowlist.kt: %v", err)
+	}
+	certKt := string(certKtBytes)
+	if !strings.Contains(certKt, "DEFAULT_OFFICIAL_SHA256") ||
+		!strings.Contains(certKt, "registerOfficialFingerprints(*DEFAULT_OFFICIAL_SHA256)") {
+		t.Fatal("MyGoCertAllowlist.kt must pre-populate and register DEFAULT_OFFICIAL_SHA256 in init")
+	}
+	hex64Re := regexp.MustCompile(`"([0-9a-f]{64})"`)
+	matches := hex64Re.FindAllStringSubmatch(certKt, -1)
+	ktFps := make([]string, 0, len(matches))
+	for _, m := range matches {
+		ktFps = append(ktFps, m[1])
+	}
+	slices.Sort(ktFps)
+	goFps := DefaultOfficialCertFingerprints()
+	if !slices.Equal(ktFps, goFps) {
+		t.Fatalf("Kotlin DEFAULT_OFFICIAL_SHA256 %v does not match Go DefaultOfficialCertFingerprints %v", ktFps, goFps)
+	}
+
+	idKtBytes, err := os.ReadFile(filepath.Join("android", "MyGoIdentityProvider.kt"))
+	if err != nil {
+		t.Fatalf("read MyGoIdentityProvider.kt: %v", err)
+	}
+	idKt := string(idKtBytes)
+	for _, required := range []string{
+		"queryIntentContentProviders",
+		"getInstalledPackages",
+		"GET_PROVIDERS",
+		IdentityExtraCallerNodeID,
+		IdentityExtraCallerCreatedAtMs,
+		"MAX_FUTURE_SKEW_MS",
+		"onConverged",
+	} {
+		if !strings.Contains(idKt, required) {
+			t.Fatalf("MyGoIdentityProvider.kt missing expected symbol/token %q", required)
+		}
+	}
+}
+
+func TestResolveIdentityFutureSkewAndBidirectionalBinding(t *testing.T) {
+	nowMs := int64(1_700_000_000_000)
+	maxSkewMs := int64(IdentityMaxFutureSkew / time.Millisecond)
+
+	// 1. Far-future peer (> now + 5min) must be ignored even when no local record exists yet.
+	dirFresh := t.TempDir()
+	bogusFutureID, _ := nodeid.Parse("aaaa bbbb cccc dddd")
+	recFresh, err := ResolveIdentity(dirFresh, "aid-fresh-01", "com.yuanzhe.easytiermygo", []PeerIdentity{
+		{Package: "com.yuanzhe.kyokai", NodeID: bogusFutureID, CreatedAtMs: nowMs + maxSkewMs + 1},
+	}, nowMs)
+	if err != nil {
+		t.Fatalf("ResolveIdentity with far-future peer failed: %v", err)
+	}
+	wantFresh := nodeid.Derive("android", "aid-fresh-01")
+	if recFresh.NodeID != wantFresh || recFresh.CreatedAtMs != nowMs {
+		t.Fatalf("far-future peer poisoned fresh identity: got %+v, want %s @ %d", recFresh, wantFresh, nowMs)
+	}
+
+	// 2. Peer slightly ahead within 5-minute tolerance is accepted when no earlier record exists,
+	//    but loses to an earlier local record.
+	dirWithin := t.TempDir()
+	slightFutureID, _ := nodeid.Parse("1111 2222 3333 4444")
+	recWithin, err := ResolveIdentity(dirWithin, "aid-within-01", "com.yuanzhe.easytiermygo", []PeerIdentity{
+		{Package: "com.yuanzhe.kyokai", NodeID: slightFutureID, CreatedAtMs: nowMs + 2*60*1000},
+	}, nowMs)
+	if err != nil {
+		t.Fatalf("ResolveIdentity within future skew failed: %v", err)
+	}
+	if recWithin.NodeID != slightFutureID {
+		t.Fatalf("expected peer within 5min skew to be adopted when no local record exists, got %+v", recWithin)
+	}
+
+	// 3. Two sibling apps with distinct per-keystore ANDROID_IDs converge to the earlier record
+	//    while each persists its own self_android_id in mygo_node_id.json.
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	recA, err := ResolveIdentity(dirA, "aid-alpha", "com.yuanzhe.kyokai", nil, nowMs-60_000)
+	if err != nil {
+		t.Fatalf("initial App A resolve failed: %v", err)
+	}
+	recBInit, err := ResolveIdentity(dirB, "aid-beta", "com.yuanzhe.easytiermygo", nil, nowMs-10_000)
+	if err != nil {
+		t.Fatalf("initial App B resolve failed: %v", err)
+	}
+	if recA.NodeID == recBInit.NodeID {
+		t.Fatal("expected distinct initial derived NodeIDs for distinct per-key ANDROID_IDs")
+	}
+
+	// App B learns of App A (earlier timestamp) -> adopts App A's NodeID bound to aid-beta.
+	recBConv, err := ResolveIdentity(dirB, "aid-beta", "com.yuanzhe.easytiermygo", []PeerIdentity{
+		{Package: "com.yuanzhe.kyokai", NodeID: recA.NodeID, CreatedAtMs: recA.CreatedAtMs},
+	}, nowMs)
+	if err != nil {
+		t.Fatalf("App B convergence failed: %v", err)
+	}
+	if recBConv.NodeID != recA.NodeID || recBConv.CreatedAtMs != recA.CreatedAtMs || recBConv.SelfAndroidID != "aid-beta" {
+		t.Fatalf("unexpected App B converged record: %+v", recBConv)
+	}
+
+	// Verify persisted JSON on disk stores App B's own self_android_id (never App A's).
+	rawJSON, err := os.ReadFile(filepath.Join(dirB, IdentityFileName))
+	if err != nil {
+		t.Fatalf("read persisted mygo_node_id.json: %v", err)
+	}
+	var persisted IdentityRecord
+	if err := json.Unmarshal(rawJSON, &persisted); err != nil {
+		t.Fatalf("unmarshal persisted record: %v", err)
+	}
+	if persisted.SelfAndroidID != "aid-beta" || persisted.NodeID != recA.NodeID {
+		t.Fatalf("persisted record bound to wrong ANDROID_ID or NodeID: %+v", persisted)
+	}
+
+	// App A learning of App B's later timestamp retains App A's earlier record.
+	recAAfter, err := ResolveIdentity(dirA, "aid-alpha", "com.yuanzhe.kyokai", []PeerIdentity{
+		{Package: "com.yuanzhe.easytiermygo", NodeID: recBInit.NodeID, CreatedAtMs: recBInit.CreatedAtMs},
+	}, nowMs)
+	if err != nil {
+		t.Fatalf("App A resolve after App B failed: %v", err)
+	}
+	if recAAfter.NodeID != recA.NodeID || recAAfter.SelfAndroidID != "aid-alpha" {
+		t.Fatalf("App A should keep earlier NodeID: got %+v, want %+v", recAAfter, recA)
+	}
+
+	// Empty ANDROID_ID must return ErrUnavailable.
+	if _, err := ResolveIdentity(dirA, "   ", "com.yuanzhe.kyokai", nil, nowMs); !errors.Is(err, nodeid.ErrUnavailable) {
+		t.Fatalf("expected ErrUnavailable for blank ANDROID_ID, got %v", err)
 	}
 }
 

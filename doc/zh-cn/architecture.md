@@ -34,7 +34,7 @@
   - **Windows**：`lower(trim(HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid)) + "\x00" + lower(systemBootVolumeSerialHex)`（仅在系统启动盘卷序列号不可读时回退为单 `MachineGuid`）。普通桌面用户进程与 `LocalSystem` 系统服务计算结果 100% 一致，同时彻底区分格式化到不同启动卷上的克隆系统镜像。
   - **Linux（`!android`）**：读取 `lower(trim(/etc/machine-id))`（回退 `/var/lib/dbus/machine-id`）。
   - **macOS**：拼接 `lower(trim(IOPlatformUUID)) + "\x00" + lower(trim(dataVolumeUUID))`（读取 `/System/Volumes/Data` APFS 数据卷 UUID，不可用时回退 `IOPlatformUUID`）。
-  - **Android**：通过 `androidbridge`（`MyGoIdentityProvider`，`${applicationId}.mygo.netid`，基于 Intent 动作 `com.yuanzhe.mygo.action.IDENTITY_PROVIDER` 动态发现）在手机上已安装的官方同系列 MyGo APK 之间执行**最早时间戳胜出**（`Earliest-Timestamp Wins`）共识，调用方全部当前签名证书（`apkContentsSigners`）均须命中多证书 SHA-256 白名单，本地缓存于 `<filesDir>/mygo_node_id.json` 并强制绑定 `self_android_id`，跨手机恢复备份时自动失效重算。
+  - **Android**：通过 `androidbridge`（`MyGoIdentityProvider`，`${applicationId}.mygo.netid`，联合使用 `com.yuanzhe.mygo.action.IDENTITY_PROVIDER` Intent 解析与扫描 `*.mygo.netid` 权威名的 `PackageManager.GET_PROVIDERS` 双重发现机制）在手机上已安装的官方同系列 MyGo APK 之间执行双向**最早时间戳胜出**（`Earliest-Timestamp Wins`）共识（含 5 分钟未来时钟偏移上限与可选 `onConverged` 实时回调），调用方全部当前签名证书（`apkContentsSigners`）均须命中预置多证书 SHA-256 白名单，本地缓存于 `<filesDir>/mygo_node_id.json` 并强制绑定各自应用的 `self_android_id`，跨手机恢复备份时自动失效重算。
 - **密码学认证私钥保持真随机生成**：消费端应用绝不由 `NodeID` 或硬件指纹派生任何私钥。每款应用各自维护独立的 CSPRNG 随机密钥（如 `Ed25519` + `ML-DSA-65` 双签名密钥、TLS 1.3 钉扎证书、Keystore ECDSA 密钥，或 `Easytier-MyGo` `<state>/computer.json` 中的 `Ed25519` 同机挑战签名密钥）。即便第三方获知机器的 `MachineGuid` 或 `NodeID`，也绝无可能伪造签名或劫持连接流量。
 
 ## 三通道传输协同

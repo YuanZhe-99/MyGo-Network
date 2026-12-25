@@ -21,7 +21,7 @@ It gives MyGo desktop and mobile applications a single deterministic `4x4` **Nod
 
 ### Deterministic `4x4` Node Identity & Key Separation
 - **Stable across reinstalls and run modes**: `nodeid.LocalNodeID()` derives a canonical 64-bit (`16`-hex) device address formatted in four 4-character groups (`e4a9 1c08 7b3d 2f10`) from OS installation fingerprints — remaining unchanged across app reinstalls, configuration resets, and User-vs-Helper privilege transitions.
-- **Android cross-APK consensus**: `androidbridge` exports a read-only `MyGoIdentityProvider` discovered dynamically via `com.yuanzhe.mygo.action.IDENTITY_PROVIDER` and verified against an all-active-signer (`apkContentsSigners`) SHA-256 certificate allowlist, adopting the earliest-created `NodeID` bound to `ANDROID_ID` so sibling apps share one ID regardless of install order.
+- **Android cross-APK consensus**: `androidbridge` provides `MyGoIdentityProvider` reference templates supporting dual sibling discovery (`com.yuanzhe.mygo.action.IDENTITY_PROVIDER` intent lookup plus visible `*.mygo.netid` `PackageManager.GET_PROVIDERS` fallback), pre-populated official all-active-signer (`apkContentsSigners`) SHA-256 allowlist verification, and bidirectional `Earliest-Timestamp Wins` convergence bound to each app's own `ANDROID_ID` so sibling apps share one ID regardless of install order.
 - **Single-box target parser**: `nodeid.ParseTarget` unambiguously classifies user input into `KindNodeID` (`4x4` spaced/hyphenated hex, `mg:<16hex>`, or bare 16-hex), `KindLegacyKyokaiID` (legacy 9-digit decimal host IDs), or `KindAddress` (IPv4, `[IPv6]`, `host:port`, `.local`, `.ts.net`, `.et.net`, or URL).
 - **Strict cryptographic separation**: `NodeID` is used solely for addressing and display; applications keep their own CSPRNG private keys (`Ed25519`, `ML-DSA-65`, ECDSA, TLS 1.3 certificates) completely independent of OS identifiers.
 
@@ -108,7 +108,7 @@ For full step-by-step workflows, see the **[User Guide](doc/en-us/user-guide.md)
 
 - **Go 1.27.5+** (pure-Go compilation works with `CGO_ENABLED=0` across Windows, macOS, Linux, and Android).
 - **CGO toolchain** (optional, required only when running `go test -race` on platforms supporting Go's race detector).
-- **Android consumers**: JDK 17 and Android SDK (`minSdk 29`, `targetSdk 36`) when merging `androidbridge/mygo-plugin.json` into a MyGo Android build.
+- **Android consumers**: JDK 17 and Android SDK (`minSdk 29`, `targetSdk 36`) when embedding the `androidbridge/android/*.kt` reference templates into a MyGo Android native plugin.
 
 ### Verification Commands
 

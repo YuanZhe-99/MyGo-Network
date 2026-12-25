@@ -3,7 +3,7 @@
 // consensus bound to ANDROID_ID, Os.socketpair FD connection wrapping, and
 // Android 11+ ConnectivityManager interface conversion shared by Android MyGo apps.
 //
-// Companion Kotlin templates live under android/*.kt with mygo-plugin.json.
+// Reference Kotlin templates live under android/*.kt for Android host plugins to embed.
 // All Go files build cleanly with CGO_ENABLED=0 across desktop and Android targets.
 package androidbridge
 
@@ -39,6 +39,12 @@ const (
 	IdentityProviderAction = "com.yuanzhe.mygo.action.IDENTITY_PROVIDER"
 	// IdentityMethodGetNodeID is the ContentProvider.call method returning an app's NodeID consensus record.
 	IdentityMethodGetNodeID = "get_node_id"
+	// IdentityExtraCallerNodeID is the request Bundle key carrying the caller's 16-hex NodeID for bidirectional convergence.
+	IdentityExtraCallerNodeID = "caller_node_id"
+	// IdentityExtraCallerCreatedAtMs is the request Bundle key carrying the caller's UTC millisecond creation timestamp.
+	IdentityExtraCallerCreatedAtMs = "caller_created_at_ms"
+	// IdentityMaxFutureSkew bounds how far ahead of local wall-clock time a sibling's reported creation timestamp may be.
+	IdentityMaxFutureSkew = 5 * time.Minute
 	// IdentityFileName is the local per-app NodeID consensus cache file stored in filesDir.
 	IdentityFileName = "mygo_node_id.json"
 )
@@ -55,6 +61,35 @@ var officialPackages = []string{
 // OfficialPackages returns a defensive copy of the official MyGo Android package list.
 func OfficialPackages() []string {
 	return append([]string(nil), officialPackages...)
+}
+
+// defaultOfficialCertFingerprints lists the built-in SHA-256 X.509 DER signing
+// certificate digests of official MyGo Android release APKs (64-hex lowercase,
+// matching Android's active apkContentsSigners).
+var defaultOfficialCertFingerprints = []string{
+	"07101327f1d5b87c639513dd024c6366be66c2a04b0c5a6355ef1b09de141b5c",
+	"596f6d72efceaf4135bfe6e0d4ba16a8eff17a929a1a06675499f8f8a6b25877",
+	"7c498e2b8c45aa367c3d28c2f1532a6ce64f1e69a309bb3924b99e926c8a1fea",
+	"aec4c7e2bf1f7668775608bbfbc671d72da4e3b222d5bd55af6a6197d13e4c81",
+}
+
+// DefaultOfficialCertFingerprints returns a defensive copy of the built-in
+// official MyGo Android release signing certificate SHA-256 hex fingerprints.
+func DefaultOfficialCertFingerprints() []string {
+	return append([]string(nil), defaultOfficialCertFingerprints...)
+}
+
+// NewOfficialCertAllowlist builds a CertAllowlist pre-populated with
+// DefaultOfficialCertFingerprints plus any optional extraSHA256Hex fingerprints.
+// Inputs: allowSameSigner permits peers sharing the caller's own active signing
+// certificate (such as debug builds); extraSHA256Hex appends additional bare or
+// colon-separated 64-hex SHA-256 certificate fingerprints.
+// Returns: a CertAllowlist failing closed on empty or partially untrusted signer sets.
+func NewOfficialCertAllowlist(allowSameSigner bool, extraSHA256Hex ...string) *CertAllowlist {
+	combined := make([]string, 0, len(defaultOfficialCertFingerprints)+len(extraSHA256Hex))
+	combined = append(combined, defaultOfficialCertFingerprints...)
+	combined = append(combined, extraSHA256Hex...)
+	return NewCertAllowlist(combined, allowSameSigner)
 }
 
 // CertAllowlist verifies Android APK signing certificate SHA-256 fingerprints
@@ -151,6 +186,8 @@ type PeerIdentity struct {
 // Returns: the winning IdentityRecord, persisted atomically to localDir/mygo_node_id.json.
 // Notes: A cached local record whose SelfAndroidID does not match selfAndroidID
 // (e.g. after cross-phone backup restore or factory reset) is discarded immediately.
+// Peer records with non-positive timestamps or timestamps more than
+// IdentityMaxFutureSkew ahead of nowMs are ignored.
 func ResolveIdentity(localDir, selfAndroidID, selfPackage string, peers []PeerIdentity, nowMs int64) (IdentityRecord, error) {
 	aid := strings.ToLower(strings.TrimSpace(selfAndroidID))
 	if aid == "" {
@@ -194,8 +231,12 @@ func ResolveIdentity(localDir, selfAndroidID, selfPackage string, peers []PeerId
 	if localValid {
 		consider(localRec)
 	}
+	maxSkewMs := int64(IdentityMaxFutureSkew / time.Millisecond)
 	for _, p := range peers {
 		if p.NodeID.IsZero() || p.CreatedAtMs <= 0 {
+			continue
+		}
+		if p.CreatedAtMs > nowMs && p.CreatedAtMs-nowMs > maxSkewMs {
 			continue
 		}
 		consider(IdentityRecord{

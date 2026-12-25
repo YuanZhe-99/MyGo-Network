@@ -56,13 +56,13 @@ func InitIdentityAndParseInput(userInput string) error {
 
 ### 2.2 Android `MyGoIdentityProvider`（无需更换现有 APK 签名证书的“最早时间戳胜出”共识）
 
-在 Android 8.0+ 上，不同签名证书的 APK 读取到的 `Settings.Secure.ANDROID_ID` 彼此不同。为了在**不更换现有各应用 APK 签名证书**的前提下，确保同一台手机上所有支持该功能的 MyGo 应用与 `Easytier MyGo` 无论按何种先后顺序安装（哪怕半年后才加装 `Easytier MyGo`）都拥有**完全相同且中途绝不跳变的 `4x4` `NodeID`**，每款 Android 应用均通过 `androidbridge` 原生插件合并以下机制：
+在 Android 8.0+ 上，不同签名证书的 APK 读取到的 `Settings.Secure.ANDROID_ID` 彼此不同。为了在**不更换现有各应用 APK 签名证书**的前提下，确保同一台手机上所有支持该功能的 MyGo 应用与 `Easytier MyGo` 无论按何种先后顺序安装（哪怕半年后才加装 `Easytier MyGo`）都拥有**完全相同且中途绝不跳变的 `4x4` `NodeID`**，每款 Android 应用均在自有原生插件中合入 `androidbridge/android/*.kt` 参考模板：
 
-1. **Manifest `ContentProvider` 与 Intent `<queries>` 声明**：应用自动合并只读 `ContentProvider`（authority 为 `${applicationId}.mygo.netid`，实现类 `MyGoIdentityProvider`），携带 `<intent-filter><action android:name="com.yuanzhe.mygo.action.IDENTITY_PROVIDER" /></intent-filter>` 与对应的 `<queries><intent>` 声明，使同系列应用可通过 `queryIntentContentProviders` 动态互相发现而无需硬编码私有包名列表。
-2. **多签名证书 SHA-256 白名单鉴权**：`MyGoIdentityProvider.call("get_node_id")` 通过 `Binder.getCallingUid()` + `PackageManager.GET_SIGNING_CERTIFICATES`（`apkContentsSigners`）校验调用方当前全部有效签名证书是否均属于 `androidbridge.CertAllowlist` 官方白名单（非官方签名 APK 一律拒绝；Debug 构建额外允许同签名调试包互访）。
-3. **`Earliest-Timestamp Wins`（最早时间戳胜出）与跨机备份防碰撞**：
-   - 应用启动时，`androidbridge.ResolveIdentity` 读取本地 `<filesDir>/mygo_node_id.json`（记录 `{node_id, self_android_id, created_at_ms}`）。若 `self_android_id` 与当前手机的 `ANDROID_ID` 不一致（例如通过云备份恢复到了新手机上），立即自动作废旧缓存；同时应在 Android 备份规则（`android:fullBackupContent` / `dataExtractionRules`）中排除 `mygo_node_id.json`。
-   - 并行向手机上已安装的其他官方兄弟 Provider 查询有效身份记录，始终采纳 **`created_at_ms` 最小（最早生成）** 的那份 `node_id` 并持久化落盘。
+1. **Manifest `ContentProvider` 与双重兄弟发现**：应用声明导出 `MyGoIdentityProvider`（authority 为 `${applicationId}.mygo.netid`），携带 `<intent-filter><action android:name="com.yuanzhe.mygo.action.IDENTITY_PROVIDER" /></intent-filter>` 与对应的 `<queries>` 声明。运行期 `MyGoIdentityConsensus` 同时结合 `PackageManager.queryIntentContentProviders(Intent(ACTION_IDENTITY_PROVIDER))` 与扫描可见导出 Provider 中以 `.mygo.netid` 结尾权威名的 `PackageManager.getInstalledPackages(GET_PROVIDERS)` 回退策略，避免在不对 `<provider>` 索引 `<intent-filter>` 的定制 OEM Android ROM 上漏发现兄弟应用。
+2. **预置多签名证书 SHA-256 白名单鉴权**：`MyGoCertAllowlist` 默认预置官方发布版 APK 的当前有效签名证书 SHA-256 指纹（`DEFAULT_OFFICIAL_SHA256`，与 Go 侧 `DefaultOfficialCertFingerprints()` 及 `NewOfficialCertAllowlist()` 保持一致）。`MyGoIdentityProvider.call("get_node_id")` 与 `MyGoIdentityConsensus.resolve` 均通过 `PackageManager.GET_SIGNING_CERTIFICATES`（`apkContentsSigners`）校验对端全部当前有效签名证书是否命中白名单（非官方签名 APK 一律拒绝；Debug 或同签名构建额外允许同签名对端互访）。
+3. **双向 `Earliest-Timestamp Wins`（最早时间戳胜出）收敛与跨机备份防碰撞**：
+   - 应用启动时，`androidbridge.ResolveIdentity` 与 `MyGoIdentityConsensus` 读取本地 `<filesDir>/mygo_node_id.json`（记录 `{node_id, self_android_id, created_at_ms}`）。若 `self_android_id` 与当前手机的 `ANDROID_ID` 不一致（例如通过云备份恢复到了新手机上），立即自动作废旧缓存；同时应在 Android 备份规则（`android:fullBackupContent` / `dataExtractionRules`）中排除 `mygo_node_id.json`。
+   - 调用兄弟 Provider（`ContentProvider.call("get_node_id", null, extras)`）时，调用方会在 `extras` 中附带自身当前有效的本地记录（`caller_node_id`、`caller_created_at_ms`）。接收侧 `MyGoIdentityProvider` 读取（或即时派生并持久化）自身记录，忽略超过 `now + 5min`（`IdentityMaxFutureSkew`）的远未来时间戳；若调用方时间戳更早，则将胜出记录绑定至**接收方自身**的 `self_android_id` 原子落盘，并在本机 `NodeID` 变更时触发可选的 `MyGoIdentityConsensus.onConverged` 回调，最后在应答 `Bundle` 中返回胜出的 `(node_id, created_at_ms)`。
    - 若本应用是该手机上安装的第一个 MyGo 应用，则由 `HMAC-SHA256("mygo/node-id/v1", "android\x00" + lower(self_android_id))[:8]` 生成初始 `node_id` 与时间戳，后续安装的任何兄弟应用都会自动继承同一 `NodeID`。
    - Android 启动初始化阶段先通过 `nodeid.RegisterAndroidProvider(...)` 注入共识结果，随后业务层调用 `nodeid.LocalNodeID()` 即可与桌面端保持完全统一的代码路径。
 

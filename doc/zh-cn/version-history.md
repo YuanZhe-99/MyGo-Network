@@ -1,5 +1,12 @@
 # 版本历史
 
+## 0.1.3（2026-12-25）
+
+- **预置官方 Android 发布版 APK 签名证书白名单**（`androidbridge`）：在 Go 侧新增 `DefaultOfficialCertFingerprints()` 与 `NewOfficialCertAllowlist(...)`，并在 `androidbridge/android/MyGoCertAllowlist.kt` 中预置 `DEFAULT_OFFICIAL_SHA256`（`init { registerOfficialFingerprints(*DEFAULT_OFFICIAL_SHA256) }`），内置经核验的官方 MyGo Android 发布版 APK 当前有效 X.509 DER 证书 SHA-256 指纹。
+- **双重兄弟发现与双向 Android `NodeID` 实时收敛**（`androidbridge/android/MyGoIdentityProvider.kt`、`androidbridge/androidbridge.go`）：联合使用 `queryIntentContentProviders` 与扫描导出 `*.mygo.netid` 权威名的 `getInstalledPackages(GET_PROVIDERS)` 兼容定制 OEM ROM；在 `ContentProvider.call` 中实现双向最早时间戳胜出收敛（附带 `caller_node_id`、`caller_created_at_ms` 与 5 分钟 `IdentityMaxFutureSkew` 未来时钟偏移上限），将胜出记录绑定至各应用自身的 `self_android_id` 原子落盘并触发可选的 `MyGoIdentityConsensus.onConverged` 回调，同时在跨进程 IPC 期间释放内部锁杜绝跨进程 Binder 死锁。
+- **移除传递式 `androidbridge/mygo-plugin.json`**：删除空 `class` 传递式插件清单，修复导入 `MyGo-Network/androidbridge` 的 Android 应用在 `egoist/mygo` 插件扫描阶段报错的问题，并同步更新中英文双语文档（`README.md`、`user-guide.md`、`app-integration.md`、`architecture.md`、`platform-notes.md`、`functions/INDEX.md`）。
+- 2026-12-25 检查：Go 1.27.5 / `MyGo-Helper` v0.1.0 / `golang.org/x/sys` v0.51.0 / EasyTier `etcores` 锁定版本 v2.7.2。
+
 ## 0.1.2（2026-12-25）
 
 - **支持预计算 `PublicNetID` 仲裁以避免密钥跨 FFI 边界传递**（`arbitrator`）：在 `NetworkConfig` 中新增可选字段 `PublicNetID`，使独立进程或 FFI 核心（例如将 `network_secret` 密封保存在加密凭据库中的 Rust 引擎）可直接向 `Arbitrator.Evaluate` 传入不可逆的 `netkey.PublicID()` 摘要，无需将明文网络密钥传出 FFI 边界。

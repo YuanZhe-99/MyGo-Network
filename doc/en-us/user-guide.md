@@ -155,11 +155,12 @@ func OpenOverlayUDP(ctx context.Context, d *dialer.Dialer, target string) (net.P
 
 ## 6. Android Native Plugin Setup (`androidbridge`)
 
-On Android (`minSdk 29`, `targetSdk 36`), include `androidbridge` (`androidbridge/mygo-plugin.json` and `androidbridge/android/*.kt`) in your MyGo Android build:
+On Android (`minSdk 29`, `targetSdk 36`), embed the reference Kotlin templates (`androidbridge/android/*.kt`) into your application's own Android native plugin and manifest (the Go `androidbridge` package deliberately does not ship a transitive `mygo-plugin.json` manifest):
 
-1. **Manifest integration**: Merges the read-only `MyGoIdentityProvider` (`${applicationId}.mygo.netid`, action `com.yuanzhe.mygo.action.IDENTITY_PROVIDER`) and `<queries>` entries for dynamic sibling identity consensus and `com.yuanzhe.easytiermygo.BridgeService` binding.
-2. **Backup exclusion**: Ensure `<filesDir>/mygo_node_id.json` is excluded from Android cloud Auto Backup so restoring app data onto a new phone never clones an old device's `NodeID` (`ResolveIdentity` also checks `self_android_id` at startup and regenerates on mismatch).
-3. **Runtime registration**: Call `androidbridge.RegisterNativeProvider(provider, filesDir, packageName)` during app initialization. This wires `nodeid.RegisterAndroidProvider`, `bridge.RegisterPlatformDialer` (Binder `Os.socketpair` FDs), and `netaddr.RegisterInterfaceProvider` (`ConnectivityManager` snapshots bypassing Android 11+ `NETLINK_ROUTE` restrictions) in one step.
+1. **Manifest integration**: Declare `MyGoIdentityProvider` (`${applicationId}.mygo.netid`, `android:exported="true"`, `<intent-filter>` action `com.yuanzhe.mygo.action.IDENTITY_PROVIDER`), `ACCESS_NETWORK_STATE`, and `<queries>` entries for `com.yuanzhe.mygo.action.IDENTITY_PROVIDER` and `com.yuanzhe.easytiermygo` so sibling identity consensus and `com.yuanzhe.easytiermygo.BridgeService` binding work across Android 11+ package visibility rules.
+2. **Pre-populated allowlist & live convergence**: `MyGoCertAllowlist` initializes with `DEFAULT_OFFICIAL_SHA256` (mirroring Go's `DefaultOfficialCertFingerprints()` / `NewOfficialCertAllowlist()`). `MyGoIdentityConsensus` performs dual sibling discovery (`queryIntentContentProviders` plus `getInstalledPackages(GET_PROVIDERS)` scanning `*.mygo.netid` authorities for OEM ROM compatibility) and bidirectional `Earliest-Timestamp Wins` convergence, invoking the optional `MyGoIdentityConsensus.onConverged` callback whenever the local `NodeID` converges to an earlier sibling record.
+3. **Backup exclusion**: Exclude `<filesDir>/mygo_node_id.json` from Android cloud Auto Backup so restoring app data onto a new phone never clones an old device's `NodeID` (`ResolveIdentity` and `MyGoIdentityConsensus` also bind every record to the local app's own `self_android_id` and regenerate on mismatch).
+4. **Runtime registration**: Call `androidbridge.RegisterNativeProvider(provider, filesDir, packageName)` during app initialization. This wires `nodeid.RegisterAndroidProvider`, `bridge.RegisterPlatformDialer` (Binder `Os.socketpair` FDs), and `netaddr.RegisterInterfaceProvider` (`ConnectivityManager` snapshots bypassing Android 11+ `NETLINK_ROUTE` restrictions) in one step.
 
 ## 7. Quick Reference and Troubleshooting
 

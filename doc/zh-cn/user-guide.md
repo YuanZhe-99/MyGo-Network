@@ -155,11 +155,12 @@ func OpenOverlayUDP(ctx context.Context, d *dialer.Dialer, target string) (net.P
 
 ## 6. Android 原生插件接入（`androidbridge`）
 
-在 Android（`minSdk 29`、`targetSdk 36`）构建中合入 `androidbridge`（`androidbridge/mygo-plugin.json` 与 `androidbridge/android/*.kt`）：
+在 Android（`minSdk 29`、`targetSdk 36`）构建中，请将 `androidbridge/android/*.kt` 参考 Kotlin 模板合入应用自有的 Android 原生插件与清单中（`androidbridge` Go 包本身不携带传递式 `mygo-plugin.json`）：
 
-1. **清单自动合并**：向 `AndroidManifest.xml` 注入只读 `MyGoIdentityProvider`（`${applicationId}.mygo.netid`，Intent 动作 `com.yuanzhe.mygo.action.IDENTITY_PROVIDER`）与对应的 `<queries>` 声明，用于动态发现同机官方兄弟应用身份并绑定 `com.yuanzhe.easytiermygo.BridgeService`。
-2. **云备份排除规则**：在应用的 Android 自动备份规则中排除 `<filesDir>/mygo_node_id.json`，避免跨手机恢复备份时带入旧手机记录（`ResolveIdentity` 启动时也会强制校验当前 `self_android_id`，不一致立即作废重算）。
-3. **运行期一键注册**：应用初始化时调用 `androidbridge.RegisterNativeProvider(provider, filesDir, packageName)`，即可一次性完成 `nodeid.RegisterAndroidProvider`、`bridge.RegisterPlatformDialer`（Binder `Os.socketpair` 描述符连接）与 `netaddr.RegisterInterfaceProvider`（`ConnectivityManager` 链路快照，绕过 Android 11+ `NETLINK_ROUTE` 权限限制）的挂载。
+1. **清单声明**：在应用的 `AndroidManifest.xml` 中声明 `MyGoIdentityProvider`（authority 为 `${applicationId}.mygo.netid`、`android:exported="true"`，携带 `<intent-filter>` 动作 `com.yuanzhe.mygo.action.IDENTITY_PROVIDER`）、`ACCESS_NETWORK_STATE` 权限，以及针对 `com.yuanzhe.mygo.action.IDENTITY_PROVIDER` 与 `com.yuanzhe.easytiermygo` 的 `<queries>` 声明，确保在 Android 11+ 包可见性限制下正常完成兄弟应用身份共识与 `com.yuanzhe.easytiermygo.BridgeService` 绑定。
+2. **预置证书白名单与实时双向收敛**：`MyGoCertAllowlist` 初始化时即自动载入 `DEFAULT_OFFICIAL_SHA256`（与 Go 侧 `DefaultOfficialCertFingerprints()` / `NewOfficialCertAllowlist()` 保持一致）。`MyGoIdentityConsensus` 联合使用 `queryIntentContentProviders` 与扫描 `*.mygo.netid` 权威名的 `getInstalledPackages(GET_PROVIDERS)` 双重发现机制（兼容不索引 `<provider>` Intent 过滤器的定制 OEM ROM），并执行双向最早时间戳胜出收敛，在本地 `NodeID` 收敛至更早的兄弟记录时触发可选的 `MyGoIdentityConsensus.onConverged` 回调。
+3. **云备份排除规则**：在应用的 Android 自动备份规则中排除 `<filesDir>/mygo_node_id.json`，避免跨手机恢复备份时带入旧手机记录（`ResolveIdentity` 与 `MyGoIdentityConsensus` 均会将记录绑定至本应用自身的 `self_android_id`，不一致时立即作废重算）。
+4. **运行期一键注册**：应用初始化时调用 `androidbridge.RegisterNativeProvider(provider, filesDir, packageName)`，即可一次性完成 `nodeid.RegisterAndroidProvider`、`bridge.RegisterPlatformDialer`（Binder `Os.socketpair` 描述符连接）与 `netaddr.RegisterInterfaceProvider`（`ConnectivityManager` 链路快照，绕过 Android 11+ `NETLINK_ROUTE` 权限限制）的挂载。
 
 ## 7. 常见问题与故障排查
 
