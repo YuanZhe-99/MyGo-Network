@@ -1,20 +1,54 @@
 # Translation guide
 
-`doc/en-us/` is the authoritative English reference and `doc/zh-cn/` is its structural Simplified Chinese mirror. Every language tree must contain the exact same Markdown files, heading levels, table row counts, and byte-identical fenced code blocks (`go run ./tools/checkdocs`). Keep Go identifiers, wire literals (`mygo-netbridge/v1`, `android_userspace`, `userspace_socks5`), socket names, and CLI commands untranslated.
+## 1. Scope
+
+`doc/en-us/` is the authoritative English documentation tree and `doc/zh-cn/` is its complete Simplified Chinese mirror. `MyGo-Network` is a headless library and carries no user-interface ARB catalogs of its own; consuming applications supply localized UI strings in their own repositories.
+
+## 2. Structural parity
+
+Every language directory under `doc/` must contain the exact same Markdown files, with the exact same heading level sequence, table row count, and byte-identical fenced code blocks. `go run ./tools/checkdocs` enforces this automatically in CI and local verification.
+
+## 3. Never translated
+
+Go package, type, function, and constant identifiers (`NodeID`, `PublicNetID`, `DelegatedToHub`, `KindLegacyKyokaiID`), wire protocol literals (`mygo-netbridge/v1`, `android_userspace`, `userspace_socks5`), socket names (`bridge.sock`, `ctl.sock`), Android intent actions (`com.yuanzhe.mygo.action.IDENTITY_PROVIDER`), file paths, CLI commands, and version numbers always stay in their original form.
+
+## 4. Style
+
+Write clear, natural technical prose aimed at external developers rather than word-for-word literal translations. Chinese prose uses standard full-width punctuation, inserting spaces around inline Latin words or numbers where it improves readability.
+
+## 5. Glossary
 
 | English | 简体中文 |
 |---|---|
 | Node ID (`4x4` `NodeID`) | 节点 ID（`4x4` `NodeID`） |
+| OS installation fingerprint | 操作系统安装指纹 |
+| key separation (addressing vs. authentication) | 寻址与认证密钥分离 |
 | App Network Assistant | App 组网助手 |
-| sibling app | 兄弟应用 |
+| sibling app / supported MyGo app | 同系列应用 / 支持该功能的 MyGo 应用 |
+| peer-to-peer (P2P) app | 对等（P2P）应用 |
+| client-only app | 纯客户端应用 |
 | earliest-timestamp wins | 最早时间戳胜出 |
+| active APK signers (`apkContentsSigners`) | 当前有效 APK 签名证书（`apkContentsSigners`） |
 | duplicate-network arbitration | 重复组网仲裁 |
+| non-reversible public network ID (`PublicNetID`) | 不可逆公开网络标识（`PublicNetID`） |
 | delegated to hub (`DelegatedToHub`) | 由组网助手托管（`DelegatedToHub`） |
 | standalone mode (`RunStandalone`) | 独立组网模式（`RunStandalone`） |
-| non-VPN userspace hub mode | 无系统 VPN 用户态协同模式 |
-| standby wake lease | 待机唤醒保活租约 |
+| disconnect debounce | 断连防抖 |
+| on-demand core cache (`etcores`) | 按需共享内核缓存（`etcores`） |
+| non-VPN userspace hub mode (`android_userspace`) | 无系统 VPN 用户态协同模式（`android_userspace`） |
+| standby wake lease (`lease.acquire`) | 待机唤醒保活租约（`lease.acquire`） |
+| inbound virtual stream forwarding (`listen.accept`) | 入站虚拟流转发（`listen.accept`） |
+| portless stream-framed UDP (`UDP ASSOCIATE`) | 无端口流内分帧 UDP（`UDP ASSOCIATE`） |
 | proxy TUN exclusion | 代理虚拟网卡剔除 |
+| cellular carrier CGNAT exclusion | 蜂窝运营商 CGNAT 网卡剔除 |
 | Fusion sentinel address | 融合占位哨兵地址 |
-| Fake-IP blocking | Fake-IP 拦截 |
-| in-place promotion (legacy ID) | 原地自动升级（旧版兼容 ID） |
+| Fake-IP blocking (`ErrFakeIPBlocked`) | Fake-IP 拦截（`ErrFakeIPBlocked`） |
+| in-place promotion (legacy 9-digit ID) | 原地自动升级（旧版 9 位兼容 ID） |
 | three-tier endpoint selection | 三层地址选路 |
+| cross-tier / intra-tier grace window | 跨层 / 同层优先等待窗口 |
+
+## 6. Review checklist
+
+- `go run ./tools/checkdocs` passes (identical file list, heading level sequence, table row counts, and byte-identical fenced code blocks).
+- Glossary terms are applied consistently and read naturally in Chinese.
+- Internal document and section links point to the corresponding files and headings inside `doc/zh-cn/`.

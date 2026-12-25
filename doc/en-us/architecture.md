@@ -11,6 +11,21 @@
 | `Easytier-MyGo` | GPL-3.0 | Optional multi-engine EasyTier and Tailscale client acting as the **App Network Assistant**. Communicates with `MyGo-Network` consumers strictly across process boundaries over `mygo-netbridge/v1` IPC (`AF_UNIX` socket or Android Binder `Os.socketpair`). |
 | Sibling MyGo Apps | App-owned | Peer-to-peer MyGo apps embed the full 3-layer stack; client-only MyGo apps embed direct addressing plus optional App Network Assistant bridging without a standalone P2P engine. |
 
+## Packages
+
+| Package | Responsibility |
+|---|---|
+| `nodeid` | Deterministic 64-bit `4x4` `NodeID` derivation from OS installation fingerprints, text formatting/parsing, Android provider registration, and `ParseTarget` single-input classification (`KindNodeID`, `KindLegacyKyokaiID`, `KindAddress`). |
+| `netkey` | Domain-separated network membership key derivation (`mygo-same-net` for EasyTier `(name, secret)` and Tailscale `tailnet`) plus non-reversible `PublicID()` (`mygo-netkey-pub\x00`) digests. |
+| `bridge` | Versioned newline-delimited JSON protocol (`mygo-netbridge/v1`), peer-credential-verified `AF_UNIX` server (`MyGo-Helper/localipc`), pre-authenticated `ServeConn` entry point for Android `Os.socketpair` FDs, session-scoped service & wake-lease tracking, and stream-hijacked SOCKS5 / inbound forwarding. |
+| `netaddr` | Cross-platform network interface classification, proxy TUN / cellular CGNAT / `198.18.0.0/15` Fake-IP / VM bridge / Fusion sentinel filtering, direct MagicDNS & Hub DNS `A`/`AAAA`/`PTR` queries, and loopback-safe remote endpoint sanitization. |
+| `endpoints` | Three-tier endpoint ranking (`TierLocalManual` > `TierPeerManual` > `TierAuto`), active-endpoint affinity, and parallel grace-window RTT probing (`ProbeParallel`). |
+| `dialer` | Overlay-aware TCP (`DialContext`) and UDP (`DialUDP`) dialer blocking `198.18.0.0/15` Fake-IPs, falling back to direct MagicDNS/Hub DNS resolution, and tunneling transparently over standard or portless stream-framed SOCKS5 (`CONNECT` and `UDP ASSOCIATE`). |
+| `arbitrator` | Stateful per-network deduplication comparing app-configured EasyTier networks against live `bridge.Status` `PublicNetID`s with a 3-second hub-disconnect debounce and optional legacy host-broadcast preservation. |
+| `etcores` | On-demand official EasyTier desktop archive downloader (`PinnedTag = "v2.7.2"`), SHA-256 checksum verifier, bounded ZIP extractor, and atomic shared per-user binary cache (`MyGo-Helper/fsutil`). |
+| `androidbridge` | Multi-certificate SHA-256 active-signer allowlist (`CertAllowlist`), `Earliest-Timestamp Wins` cross-APK `NodeID` consensus (`MyGoIdentityProvider`), `BridgeService` Binder `Os.socketpair` transport, and Android 11+ `ConnectivityManager` link snapshots. |
+| `tools/checkdocs` | CI and local verifier enforcing identical file lists, heading levels, table row counts, and byte-identical fenced code blocks across `doc/en-us` and `doc/zh-cn`. |
+
 ## Identity and key separation
 
 `MyGo-Network` enforces a strict two-layer separation between deterministic device addressing and cryptographic authentication:
@@ -33,4 +48,10 @@ Applications built on `MyGo-Network` combine up to three transport channels unde
 ## Three-tier endpoint ranking and overlay-aware dialing
 
 - **Tiered selection (`endpoints`)**: Ranks peer candidates across `TierLocalManual` (Tier 1, local user override), `TierPeerManual` (Tier 2, peer-published WAN/DDNS endpoint), and `TierAuto` (Tier 3, App Network Assistant overlay IPs/scoped domains, standalone mesh IPs, verified LAN/mDNS). `ProbeParallel` races candidates concurrently with a `1500 ms` cross-tier grace window and a `150 ms` intra-tier grace window so lower-latency higher-priority paths win deterministically without stalling on dead addresses.
-- **Transparent TCP and UDP dialing (`dialer`)**: Blocks `198.18.0.0/15` Fake-IP resolution poisoning (`ErrFakeIPBlocked`), resolves `*.mygo.internal`, `*.ts.net`, and `*.et.net` directly against Hub DNS or device-local MagicDNS when system DNS is hijacked, and dials overlay destinations either directly over kernel TUN (`tun` / `android_vpn`) or through SOCKS5 `CONNECT` and `UDP ASSOCIATE` (`userspace_socks5` / `android_userspace`). Over portless stream transports (`bridge.proxy.socks5` on Unix sockets or Android `Os.socketpair` FDs), `UDP ASSOCIATE` switches seamlessly to length-prefixed RFC 1928 UDP frames in-band without opening any `127.0.0.1` TCP or UDP port.
+- **Transparent TCP and UDP dialing (`dialer`)**: Blocks `198.18.0.0/15` Fake-IP resolution poisoning (`ErrFakeIPBlocked`), resolves `*.mygo.internal`, `*.ts.net`, and `*.et.net` directly against Hub DNS or device-local MagicDNS when system DNS is hijacked, and dials overlay destinations either directly over kernel TUN (`tun` / `android_vpn`) or through SOCKS5 `CONNECT` and `UDP ASSOCIATE` (`userspace_socks5` / `android_userspace`). Over portless stream transports (`bridge.proxy.socks5` on Unix sockets or Android `Os.socketpair` FDs), replying `BND.ADDR = 0.0.0.0, BND.PORT = 0` switches `UDP ASSOCIATE` seamlessly to `uint16-be` length-prefixed RFC 1928 UDP frames in-band without opening any `127.0.0.1` TCP or UDP port.
+
+## Cross-cutting rules
+
+- **Connection-bound session cleanup**: Every `service.register` entry, `lease.acquire` standby wake lease, and `listen.accept` waiter in `bridge` is owned by its underlying `net.Conn` and automatically removed on socket `EOF` or Binder `linkToDeath`.
+- **Bounded wire and archive inputs**: NDJSON bridge frames, service/metadata counts, SOCKS5 UDP frames (`64 KiB`), and `etcores` archive downloads (`200 MiB`, rejecting symlinks and path traversal) enforce fixed memory and size caps.
+- **Active-signer-only Android trust**: `CertAllowlist` validates solely active `apkContentsSigners` (never rotated-away `signingCertificateHistory`) and requires *all* signers on a multi-signed APK to match before granting `MyGoIdentityProvider` or `BridgeService` access.

@@ -13,13 +13,13 @@ This guide specifies how MyGo applications integrate `github.com/YuanZhe-99/MyGo
 
 Both profiles remain 100 % functional when `Easytier-MyGo` is **not** installed. Installing and running `Easytier-MyGo` upgrades connectivity automatically without re-pairing devices or changing `NodeID`s.
 
-## 2. Unified `4x4` `NodeID`, Android identity consensus, and `Kyokai` legacy upgrade
+## 2. Unified `4x4` `NodeID`, Android identity consensus, and legacy 9-digit ID migration
 
 ### 2.1 Computing `NodeID` and parsing single-box user targets
 
 Every device displays one canonical 64-bit `NodeID` formatted as four 4-hex groups (`e4a9 1c08 7b3d 2f10`). The ID stays unchanged across app reinstalls, config resets, and desktop User-vs-Helper mode switches, changing only when the operating system is reinstalled (or an Android device is factory-reset). Keep your application's cryptographic authentication keys (`Ed25519`, `ML-DSA-65`, ECDSA, TLS 1.3 certificates) in their own CSPRNG key files — never derive private keys from `NodeID`.
 
-Use `nodeid.ParseTarget` whenever your UI provides a single connection input box accepting a `4x4` `NodeID`, a legacy 9-digit `Kyokai` ID, or a direct IP / hostname / URL:
+Use `nodeid.ParseTarget` whenever your UI provides a single connection input box accepting a `4x4` `NodeID`, a legacy 9-digit decimal host ID (`nodeid.KindLegacyKyokaiID`), or a direct IP / hostname / URL:
 
 ```go
 package netsetup
@@ -46,7 +46,7 @@ func InitIdentityAndParseInput(userInput string) error {
 	case nodeid.KindNodeID:
 		// Dial peer by 64-bit unified NodeID (target.NodeID)
 	case nodeid.KindLegacyKyokaiID:
-		// 9-digit legacy Kyokai ID (target.LegacyID, e.g. "482916735")
+		// 9-digit legacy host ID (target.LegacyID, e.g. "482916735")
 	case nodeid.KindAddress:
 		// Direct IPv4, [IPv6], host:port, .local, .ts.net, .et.net, or URL (target.Address)
 	}
@@ -66,22 +66,22 @@ On Android 8.0+, `Settings.Secure.ANDROID_ID` is scoped per APK signing certific
    - If no sibling app has initialized an ID yet, the first installed MyGo app derives `HMAC-SHA256("mygo/node-id/v1", "android\x00" + lower(self_android_id))[:8]`, records `created_at_ms`, and becomes the seed that later sibling installs inherit automatically.
    - Register the provider hook during Android startup via `nodeid.RegisterAndroidProvider(...)` before calling `nodeid.LocalNodeID()`.
 
-### 2.3 `Kyokai` legacy 9-digit ID compatibility and in-place record promotion
+### 2.3 Legacy 9-digit host ID compatibility and in-place record promotion
 
-`Kyokai` migrates from its legacy 9-digit decimal ID to the unified `4x4` `NodeID` without breaking existing `<= v1.5.4` clients or requiring users to re-enter saved passwords:
+Applications migrating from a legacy 9-digit decimal host ID (`nodeid.KindLegacyKyokaiID`) to the unified `4x4` `NodeID` preserve backward compatibility with older controllers without requiring users to re-enter saved credentials:
 
-1. **Settings-only legacy ID**: `Kyokai`'s main screen, address bar placeholder, and device cards display **only** the `4x4` `NodeID`. The `Ed25519`-derived 9-digit ID (`482 916 735`) moves exclusively to **Settings › Compatibility › Legacy ID** (read-only) and is published in `ServiceRegistration.Meta["kyokai_legacy_id"]` so older controllers can still reach upgraded hosts.
-2. **Smart legacy host broadcast**: Android `Kyokai` (controller-only) and desktop `Kyokai` with remote control disabled set `KeepLegacyHostBroadcast: false`, suspending standalone EasyTier immediately whenever `Easytier-MyGo` shares the network. Desktop `Kyokai` with **Allow remote control** enabled defaults `KeepLegacyHostBroadcast: true` so its lightweight host listener continues advertising `hostname = "Kyokai-<9-digit>"` to unupgraded `1.5.x` controllers while routing outbound sessions through the App Network Assistant; once all authorized `trusted_devices` have connected over the new protocol, Settings offers a one-click prompt to turn legacy broadcast off.
-3. **In-place controller promotion**: `HostHello` and `ClientHello` carry `mygo_node_id` (`8` bytes) under `Kyokai`'s dual `Ed25519 + ML-DSA-65` signature. When an upgraded controller connects to (or discovers) a saved 9-digit host and verifies its signed `mygo_node_id`, it atomically promotes the primary key in `secrets.bin` (`known_hosts`, `saved.<id>`, `saved_password.<id>`) and `gui.json` (`Viewers`, `ServiceViewers`, `Aliases`, `Uses`, `Terminals`, `DisplayProfiles`) from the 9-digit ID to the `16-hex` `NodeID` (retaining `legacy_id` internally for deduplication).
+1. **Settings-only legacy ID**: The main window, connection input placeholder, and device history cards display **only** the `4x4` `NodeID`. The `Ed25519`-derived 9-digit ID (`482 916 735`) moves exclusively to **Settings › Compatibility › Legacy ID** (read-only) and is published in `ServiceRegistration.Meta["kyokai_legacy_id"]` so older controllers can still resolve upgraded hosts via `bridge.ResolveQuery{MetaKey: "kyokai_legacy_id", MetaValue: "482916735"}`.
+2. **Smart legacy host broadcast (`KeepLegacyHostBroadcast`)**: Controller-only builds (such as mobile controllers) and desktop hosts with remote access disabled set `KeepLegacyHostBroadcast: false`, suspending standalone EasyTier immediately whenever `Easytier-MyGo` shares the network. Desktop hosts with remote access enabled default `KeepLegacyHostBroadcast: true` so their lightweight host listener continues advertising the legacy mesh hostname to unupgraded controllers while routing outbound sessions through the App Network Assistant; once all authorized trusted devices have connected over the new protocol, Settings offers a one-click option to disable legacy broadcast.
+3. **In-place controller promotion**: Handshake messages carry the 8-byte `mygo_node_id` under the host's dual `Ed25519 + ML-DSA-65` signature. When an upgraded controller connects to (or discovers) a saved 9-digit host and verifies its signed `mygo_node_id`, it atomically promotes the primary key of saved host credentials, known-host fingerprints, aliases, and display profiles from the 9-digit ID to the `16-hex` `NodeID` (retaining `legacy_id` internally for deduplication).
 
 ## 3. Connecting to EasyTier MyGo "App Network Assistant" (`mygo-netbridge/v1`)
 
-When **EasyTier MyGo** runs with **App Network Assistant** (**App 组网助手**) enabled, sibling apps attach through `github.com/YuanZhe-99/MyGo-Network/bridge`:
+When **EasyTier MyGo** runs with **App Network Assistant** enabled, supported apps attach through `github.com/YuanZhe-99/MyGo-Network/bridge`:
 
 - **Desktop (`bridge.sock`)**: `bridge.NewDefaultClient()` dials `bridge.DefaultSocketPaths()` (`SystemSocketPath()` when the privileged helper is active, falling back to `UserSocketPath()`). `bridge.sock` is physically separate from `Easytier-MyGo`'s administrative `ctl.sock`: it authenticates the active desktop user via `MyGo-Helper/localipc`, never exposes `network_secret` or `tailscaled.state`, and works identically across **No privileges** (`DataplaneUserspaceSOCKS5`), **Follow GUI**, and **Background service** (`DataplaneTUN` or `DataplaneUserspaceSOCKS5`).
-- **Android (`BridgeService` + `Os.socketpair`, dual-dataplane)**: On Android, register the Binder `Os.socketpair(AF_UNIX, SOCK_STREAM)` dialer with `bridge.RegisterPlatformDialer`. Binding `com.yuanzhe.easytiermygo.BridgeService` with `BIND_AUTO_CREATE` wakes `Easytier-MyGo` headlessly (`HostImpl.startHeadless`), validates the caller's APK signing certificate against the official MyGo SHA-256 allowlist, exempts the hub from Android 12+ cached-app freezing while bound, and supports **both** Android dataplanes with zero `127.0.0.1` ports:
-  - **Mode A (`DataplaneAndroidVPN`)**: `MyGoVpnService` owns `tun0` (routing official `com.yuanzhe.*` apps by default and reporting `Status.CallerRouted = true`). Outbound sockets can dial virtual IPs directly through the kernel or via `OpenSOCKS5`.
-  - **Mode B (`DataplaneAndroidUserspace`, Clash / third-party VPN coexistence)**: When Clash, Sing-box, or another VPN holds Android's single `VpnService` slot (`onRevoke`), or when the user enables **App Network Assistant only (no system VPN)** in `Easytier-MyGo`, `Easytier-MyGo` keeps `libeasytier_ffi.so`, `tsnet`, and `netmux` alive on an in-memory gVisor `UserspaceStack`. Outbound TCP (`CONNECT`) and UDP (`UDP ASSOCIATE` with in-band length-prefixed RFC 1928 frames) tunnel through `client.OpenSOCKS5`, while inbound virtual connections to ports registered via `RegisterServiceSession` arrive over `client.ListenInbound`!
+- **Android (`BridgeService` + `Os.socketpair`, dual-dataplane)**: On Android, register the Binder `Os.socketpair(AF_UNIX, SOCK_STREAM)` dialer with `bridge.RegisterPlatformDialer`. Binding `com.yuanzhe.easytiermygo.BridgeService` with `BIND_AUTO_CREATE` wakes `Easytier-MyGo` headlessly (`HostImpl.startHeadless`), validates all active signers on the caller APK against the official MyGo SHA-256 allowlist, exempts the hub from Android 12+ cached-app freezing while bound, and supports **both** Android dataplanes with zero `127.0.0.1` ports:
+  - **Mode A (`DataplaneAndroidVPN`)**: `MyGoVpnService` owns `tun0` (routing official sibling packages by default and reporting `Status.CallerRouted = true`). Outbound sockets can dial virtual IPs directly through the kernel or via `OpenSOCKS5`.
+  - **Mode B (`DataplaneAndroidUserspace`, Clash / third-party VPN coexistence)**: When Clash, Sing-box, or another VPN holds Android's single `VpnService` slot (`onRevoke`), or when the user enables **No-system-VPN coexistence mode** in `Easytier-MyGo`, `Easytier-MyGo` keeps `libeasytier_ffi.so`, `tsnet`, and `netmux` alive on an in-memory gVisor `UserspaceStack`. Outbound TCP (`CONNECT`) and UDP (`UDP ASSOCIATE` with in-band length-prefixed RFC 1928 frames) tunnel through `client.OpenSOCKS5`, while inbound virtual connections to ports registered via `RegisterServiceSession` arrive over `client.ListenInbound`.
 - **Standby wake leases (`AcquireLease`)**: Hold a wake lease only while awaiting unsolicited inbound sessions in the background (for example wireless device-wake standby or an active remote-desktop session). Closing the connection or process crash releases the lease automatically on socket EOF / Binder death so phones return to zero-idle `StateStandby`.
 
 ```go
@@ -236,7 +236,7 @@ func ReconcileStandaloneMesh(
 All MyGo apps (both P2P and client-only) route peer connections through `netaddr`, `endpoints`, and `dialer`:
 
 1. **Sanitizing local and remote addresses (`netaddr`)**:
-   - `netaddr.DetectLocalEndpoints` + `netaddr.MergeBridgeStatus` enumerates valid LAN, `.local` mDNS, standalone mesh, and App Network Assistant addresses while automatically stripping proxy TUNs (Clash, Mihomo, Sing-box, Surge, Hiddify, V2Ray, Xray, Karing, FlClash), `198.18.0.0/15` Fake-IPs, Docker/WSL/VM/Waydroid bridges, and EasyTier MyGo Fusion/DNS sentinel addresses (`100.100.100.2`, `100.100.100.53`, `100.100.100.100`, `100.100.100.101`, `fd4d:7947:6f00::1`, `169.254.53.53`, `127.0.0.153`).
+   - `netaddr.DetectLocalEndpoints` + `netaddr.MergeBridgeStatus` enumerates valid LAN, `.local` mDNS, standalone mesh, and App Network Assistant addresses while automatically stripping proxy TUNs (Clash, Mihomo, Sing-box, Surge, Hiddify, V2Ray, Xray, Karing, FlClash), mobile cellular carrier CGNAT interfaces (`rmnet`, `ccmni`, `pdp_ip`, `clat`, `wwan`), `198.18.0.0/15` Fake-IPs, Docker/WSL/VM/Waydroid bridges, and EasyTier MyGo Fusion/DNS sentinel addresses (`100.100.100.2`, `100.100.100.53`, `100.100.100.100`, `100.100.100.101`, `fd4d:7947:6f00::1`, `169.254.53.53`, `127.0.0.153`).
    - `netaddr.FilterRemoteEndpoints` sanitizes peer-advertised addresses and **never** accepts `127.0.0.1` / `::1` unless the peer was cryptographically verified as the exact same host (`AllowLoopback: true`), preventing userspace `no_tun` loopback-source rewriting traps.
    - On Android 11+ (`targetSdk 36`), pass `ConnectivityManager` snapshots via `netaddr.RegisterInterfaceProvider` + `androidbridge.ToInterfaceSnapshots` so interface discovery never fails on restricted `NETLINK_ROUTE` sockets.
 2. **Three-tier ranking and parallel grace-window probing (`endpoints`)**:

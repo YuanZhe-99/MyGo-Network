@@ -1,25 +1,47 @@
 # Platform notes
 
+`MyGo-Network` supports **Windows**, **macOS**, **Linux**, and **Android**. This document summarizes how each operating system derives deterministic `4x4` `NodeID`s, authenticates local `mygo-netbridge/v1` IPC connections, enumerates network interfaces, caches on-demand EasyTier cores, and handles platform-specific constraints.
+
+## Platform overview
+
+| Platform | Architectures | `NodeID` Fingerprint Input | `mygo-netbridge/v1` Transport & Auth | Interface Discovery | `etcores` Shared Cache |
+|---|---|---|---|---|---|
+| **Windows** | x64, ARM64 | `HKLM\...\Cryptography\MachineGuid` + boot volume serial (`GetVolumeInformationW`) | `AF_UNIX` socket + Win32 DACL & `SIO_AF_UNIX_GETPEERPID` Medium+ integrity check | `net.Interfaces()` + proxy/WSL/Hyper-V filter | `%LOCALAPPDATA%\MyGo\cores\<tag>\` |
+| **macOS** | Apple silicon (`arm64`), Intel (`x64`) | `IOPlatformUUID` (`ioreg`) + `/System/Volumes/Data` volume UUID (`diskutil`) | `AF_UNIX` socket + kernel `LOCAL_PEERCRED` UID/GID verification | `net.Interfaces()` + `utun`/proxy/VM filter & `scutil` `.local` check | `~/Library/Application Support/MyGo/cores/<tag>/` |
+| **Linux** | x64, ARM64 | `/etc/machine-id` (fallback `/var/lib/dbus/machine-id`) | `AF_UNIX` socket + kernel `SO_PEERCRED` & `SO_PEERGROUPS` check | `net.Interfaces()` + proxy/Docker/Waydroid/`etmdns` filter | `$XDG_DATA_HOME/mygo/cores/<tag>/` (`~/.local/share/mygo/cores/<tag>/`) |
+| **Android** | ARM64 (Android 10+ / API 29+) | `MyGoIdentityProvider` `Earliest-Timestamp Wins` consensus bound to `ANDROID_ID` | Binder `BridgeService` + `Os.socketpair(AF_UNIX, SOCK_STREAM)` + active-signer SHA-256 allowlist | `ConnectivityManager` link snapshots (`androidbridge.ToInterfaceSnapshots`) | N/A (Android apps bundle `libeasytier_ffi.so` in APK `jniLibs`) |
+
 ## Windows
 
-- `nodeid.LocalNodeID` combines `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` with the system boot volume serial number (`GetVolumeInformationW`), producing an identical `4x4` `NodeID` in unprivileged desktop apps and `LocalSystem` services while separating cloned disk images.
-- `bridge.SystemSocketPath` and `bridge.UserSocketPath` use `AF_UNIX` sockets protected by `MyGo-Helper/localipc` Win32 DACLs and token integrity checks (`SIO_AF_UNIX_GETPEERPID`).
-- `etcores` stores verified `easytier-core.exe` and `easytier-cli.exe` archives under `%LOCALAPPDATA%\MyGo\cores\<tag>\` using atomic renames.
+- **Unified User & Service `NodeID`**: `nodeid.LocalNodeID` reads `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` with `KEY_WOW64_64KEY` and combines it with the 32-bit hexadecimal volume serial number of the Windows boot volume (`GetSystemWindowsDirectoryW` → `GetVolumeInformationW`). Both unprivileged desktop applications and `LocalSystem` services compute the exact same `NodeID`, while cloned disk images formatted onto a new system volume receive distinct IDs.
+- **Local IPC security**: `bridge.SystemSocketPath` (`%ProgramData%\EasyTier MyGo\run\bridge.sock`) and `bridge.UserSocketPath` (`%LOCALAPPDATA%\EasyTier MyGo\run\bridge.sock`) use `AF_UNIX` sockets secured via `MyGo-Helper/localipc`. Helper listeners allow non-sandboxed Medium-or-higher integrity local tokens (`DefaultHelperPermissions`) while rejecting Low/Untrusted integrity, Restricted, and AppContainer tokens.
+- **Atomic core caching**: `etcores` extracts official `.zip` archives into a temporary directory under `%LOCALAPPDATA%\MyGo\cores`, verifies SHA-256 digests and required executables (`easytier-core.exe`, `easytier-cli.exe`), and commits the version folder atomically.
 
 ## macOS
 
-- `nodeid.LocalNodeID` combines `IOPlatformUUID` with the APFS `/System/Volumes/Data` volume UUID so OS upgrades preserve the `NodeID` while full disk erases generate a fresh ID.
-- `bridge` authenticates local Unix-socket peers via kernel `LOCAL_PEERCRED`.
-- `etcores` caches verified binaries under `~/Library/Application Support/MyGo/cores/<tag>/`.
+- **Upgrade-safe `NodeID`**: `nodeid.LocalNodeID` combines the hardware `IOPlatformUUID` with the APFS `/System/Volumes/Data` UUID. Standard macOS OTA updates preserve both values, whereas erasing the data volume or restoring onto different hardware produces a new `NodeID`.
+- **Unix socket path length & peer checks**: `bridge` authenticates local callers via kernel `LOCAL_PEERCRED` (`MyGo-Helper/localipc`). Custom test or runtime socket paths on macOS must stay within Darwin's 103-byte `sun_path` limit (`/var/run/easytier-mygo/bridge.sock` and `~/Library/Application Support/EasyTier MyGo/run/bridge.sock` stay well below this bound).
 
 ## Linux
 
-- `nodeid.LocalNodeID` reads `/etc/machine-id` (with fallback to `/var/lib/dbus/machine-id`).
-- `bridge` verifies local peers via kernel `SO_PEERCRED` and `SO_PEERGROUPS` (`MyGo-Helper/localipc`).
-- `etcores` caches verified binaries under `$XDG_DATA_HOME/mygo/cores/<tag>/` (or `~/.local/share/mygo/cores/<tag>/`).
+- **Machine identity & static builds**: `nodeid.LocalNodeID` reads `/etc/machine-id` (falling back to `/var/lib/dbus/machine-id`) with zero CGO dependencies (`CGO_ENABLED=0`).
+- **Socket directory permissions**: `bridge.Listen` enforces `0700` parent directory permissions for user-mode sockets (`$XDG_RUNTIME_DIR/easytier-mygo/bridge.sock` or fallback state path) and `0755` root-owned parent directories with `0666` peer-credential-checked sockets for system helpers (`/run/easytier-mygo/bridge.sock`), verified via `SO_PEERCRED` and `SO_PEERGROUPS`.
 
 ## Android
 
-- `androidbridge` resolves `NodeID` across official MyGo sibling APKs via `MyGoIdentityProvider` (`${applicationId}.mygo.netid`) using `PackageManager.GET_SIGNING_CERTIFICATES` SHA-256 allowlist verification and `Earliest-Timestamp Wins` consensus bound to `self_android_id` (excluding `<filesDir>/mygo_node_id.json` from cloud backup).
-- `BridgeService` exchanges `Os.socketpair(AF_UNIX, SOCK_STREAM)` descriptors over Android Binder (`net.FileConn`), supporting both `VpnService` `tun0` (`android_vpn`) and non-VPN userspace SOCKS5 TCP/UDP + inbound stream forwarding (`android_userspace`) with zero localhost TCP ports.
-- `ConnectivityManager` link snapshots feed `netaddr.RegisterInterfaceProvider` on Android 11+ (`targetSdk 36`) where direct `NETLINK_ROUTE` interface enumeration is restricted.
+- **Decentralized multi-APK `NodeID` consensus**: Because Android 8.0+ scopes `Settings.Secure.ANDROID_ID` per APK signing key, `androidbridge` merges `MyGoIdentityProvider` (`${applicationId}.mygo.netid`) advertising intent action `com.yuanzhe.mygo.action.IDENTITY_PROVIDER`. Sibling apps discover installed providers via `PackageManager.queryIntentContentProviders`, verify that **all** active `apkContentsSigners` match `CertAllowlist` (ignoring rotated-away `signingCertificateHistory`), and adopt the earliest `created_at_ms` record persisted in `<filesDir>/mygo_node_id.json` (bound to `self_android_id` so cross-phone cloud backup restores invalidate automatically).
+- **Portless dual-dataplane Binder bridge**: `MyGoBridgeClient` and `MyGoBridgeBinder` reject `FLAG_ONEWAY` (`reply == null`) calls, serialize rebinds cleanly without leaking `ServiceConnection` registrations, and exchange `Os.socketpair(AF_UNIX, SOCK_STREAM)` file descriptors converted to `net.Conn` via `net.FileConn`. Zero `127.0.0.1` TCP or UDP ports are opened on Android; in non-VPN userspace mode (`DataplaneAndroidUserspace`), SOCKS5 `UDP ASSOCIATE` frames RFC 1928 datagrams in-band over the hijacked `socketpair` stream.
+- **Android 11+ interface & cellular CGNAT handling**: `MyGoNetworkSnapshot` queries `ConnectivityManager.getAllNetworks()` and `getLinkProperties()` to populate `netaddr.RegisterInterfaceProvider` without restricted `NETLINK_ROUTE` sockets, explicitly flagging `TRANSPORT_CELLULAR` and cellular interface prefixes (`rmnet`, `v4-rmnet`, `ccmni`, `pdp_ip`, `clat`, `wwan`) so mobile carrier CGNAT (`100.64.0.0/10`) never triggers false overlay hints or outbound `100.100.100.100:53` MagicDNS queries.
+
+## Verification coverage
+
+GitHub Actions CI (`.github/workflows/ci.yml`) runs on every push and tag across `ubuntu-latest`, `macos-latest`, and `windows-latest`:
+- `gofmt -l .`, `go mod tidy -diff`, `go vet ./...`, and `go run ./tools/checkdocs`.
+- Full unit test suites with `-race` enabled across Linux, macOS, and Windows, plus `CGO_ENABLED=0 go test ./...`.
+- Cross-compilation `go vet` checks for `GOOS=android GOARCH=arm64` (`CGO_ENABLED=0`) and zero-GUI dependency graph verification (`go list -deps ./...` rejecting `egoist/mygo` and `MyGo-UI`).
+
+## Known limitations
+
+- **Desktop-only `etcores` downloads**: Upstream EasyTier does not publish prebuilt Android shared libraries in its desktop `.zip` release assets; `etcores` targets `windows`, `darwin`, and `linux` (`amd64` and `arm64`), while Android P2P applications bundle `libeasytier_ffi.so` at build time.
+- **Unix `sun_path` length cap**: Operating systems cap `AF_UNIX` socket paths at 104–108 bytes; callers supplying custom `ListenOptions.Path` values in deeply nested temporary directories should use short runtime paths (such as `os.MkdirTemp("", "mgb")`).
+- **Windows ARM64 local `-race`**: Go's thread sanitizer (`-race`) does not currently support native `windows/arm64` hosts; run race-detector checks on `linux/amd64`, `linux/arm64`, `darwin/arm64`, or `windows/amd64` (all enforced in CI).

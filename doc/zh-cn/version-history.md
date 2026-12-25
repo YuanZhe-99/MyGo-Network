@@ -1,10 +1,15 @@
 # 版本历史
 
-## v0.1.0
+## 0.1.1（2026-12-25）
 
-首个无界面 Go 基础网络模块版本，统一 MyGo 设备节点身份、App 组网助手桥接、重复组网去重仲裁、按需官方 EasyTier 内核缓存、代理网卡净化发现与三层覆盖网智能拨号：
-- 跨 Windows（`MachineGuid` + 系统启动卷序列号）、Linux（`machine-id`）、macOS（`IOPlatformUUID` + 数据卷 UUID）与 Android（基于 `androidbridge` `MyGoIdentityProvider` 的跨 APK 最早时间戳胜出共识）的确定性 `4x4` `NodeID`（`nodeid`），以及单输入框连接目标分类器 `ParseTarget`（`KindNodeID`、`KindLegacyKyokaiID`、`KindAddress`）。
-- `mygo-netbridge/v1` 客户端与对端凭据鉴权服务端（`bridge`），支持状态查询、节点发现、`Resolve`、合并推送 `Watch`、本机服务注册 `ServiceRegistration`、待机唤醒保活租约、流劫持 SOCKS5（`CONNECT` + 无端口流内分帧 `UDP ASSOCIATE`）及 Android 无系统 VPN 用户态入站流转发。
-- 不可逆网络公开标识（`netkey`）、带 3 秒断连防抖的自建与助手去重仲裁器（`arbitrator`），以及按需 SHA-256 校验的官方 EasyTier `v2.7.2` 用户级共享缓存（`etcores`）。
-- 代理 TUN、`198.18.0.0/15` Fake-IP、虚拟网桥及 EasyTier MyGo 融合/DNS 哨兵地址剔除与 MagicDNS 直查（`netaddr`）、三层保护窗口并行 RTT 竞速（`endpoints`）及透明 TCP/UDP 智能拨号器（`dialer`）。
-- 核验 Go 1.27.5 与 `MyGo-Helper` v0.1.0，依赖图不含任何图形界面或业务应用包。
+- **Android Kotlin Binder 模板兼容性修复**（`androidbridge/android/MyGoBridgeClient.kt`）：将 `MyGoBridgeBinder.onTransact` 对齐至 Android 五参数 `Os.socketpair(AF_UNIX, SOCK_STREAM, 0, fd0, fd1)` 签名（确保 `FileDescriptor` 无泄漏关闭）、显式 `Binder.getCallingUid()` 及 `Parcelable.PARCELABLE_WRITE_RETURN_VALUE`，保障消费端 Android Gradle 构建在各目标 SDK 下编译通过。
+- **双语文档体系升级**（[README.md](README.md)、[user-guide.md](user-guide.md)、[app-integration.md](app-integration.md)、[architecture.md](architecture.md)、[development.md](development.md)、[platform-notes.md](platform-notes.md)、[third-party.md](third-party.md)、[translation-guide.md](translation-guide.md)、[functions/INDEX.md](functions/INDEX.md)）：将中英文文档全面对齐至 MyGo 仓库标准，新增独立使用指南（`user-guide.md`）并完善仓库根指南（`README.md`、`AGENTS.md`）。
+- 2026-12-25 检查：Go 1.27.5 / `MyGo-Helper` v0.1.0 / `golang.org/x/sys` v0.51.0 / EasyTier `etcores` 锁定版本 v2.7.2。
+
+## 0.1.0（2026-12-24）
+
+- **确定性 `4x4` `NodeID` 与 Android 跨 APK 身份共识**（[architecture.md](architecture.md#节点身份与认证密钥双层分离)、[app-integration.md](app-integration.md#2-统一-4x4-nodeidandroid-跨-apk-身份共识与旧版-9-位-id-平滑迁移)）：新增 `nodeid`（`LocalNodeID`、`Format`、`Parse`、`Derive` 及区分 `KindNodeID`、`KindLegacyKyokaiID` 与 `KindAddress` 的 `ParseTarget`），覆盖 Windows（`MachineGuid` + 系统启动盘卷序列号）、Linux（`/etc/machine-id`）、macOS（`IOPlatformUUID` + APFS 数据卷 UUID）与 Android（基于 `androidbridge` `MyGoIdentityProvider` 的 `com.yuanzhe.mygo.action.IDENTITY_PROVIDER` 动态发现、绑定 `self_android_id` 的最早时间戳胜出共识及当前有效签名 `apkContentsSigners` 全量 SHA-256 白名单校验）。
+- **App 组网助手进程间通信（`mygo-netbridge/v1`）**（[architecture.md](architecture.md#三通道传输协同)、[user-guide.md](user-guide.md#3-连接-app-组网助手bridge)）：新增 `bridge` 客户端与基于 `MyGo-Helper/localipc` 对端凭据鉴权的服务端，支持零密钥暴露的 `status`、`peers`、`resolve`、合并推送 `watch`、绑定连接生命周期的 `service.register` 服务登记与 `lease.acquire` 待机唤醒租约、流劫持 SOCKS5（`CONNECT` 与无端口长度前缀 RFC 1928 `UDP ASSOCIATE`），以及桌面 `AF_UNIX` 套接字与 Android Binder `Os.socketpair` 描述符上的无系统 VPN 用户态入站流投递（`listen.accept`、`forward`）。
+- **重复组网去重仲裁与按需校验共享内核**（[app-integration.md](app-integration.md#4-避免重复建立-p2p-网络arbitrator--netkey与按需共享内核etcores)）：新增 `netkey`（`EasyTierKey`、`TailscaleKey`、不可逆公开标识 `PublicID`）、`arbitrator`（带 3 秒断连防抖与可选 `KeepLegacyHostBroadcast` 的 `DelegatedToHub` / `RunStandalone` 裁决），以及 `etcores`（按需下载官方锁定版 EasyTier `v2.7.2` 桌面压缩包、SHA-256 校验与用户级原子共享缓存）。
+- **代理网卡净化、三层并行探测与覆盖网智能拨号**（[user-guide.md](user-guide.md#5-网卡地址净化三层并行竞速与覆盖网拨号netaddrendpointsdialer)）：新增 `netaddr`（剔除代理 TUN、Android 蜂窝运营商 CGNAT 网卡、`198.18.0.0/15` Fake-IP、虚拟机/容器网桥及融合/DNS 哨兵地址 `100.100.100.2`、`100.100.100.53`、`100.100.100.100`、`100.100.100.101`、`fd4d:7947:6f00::1`、`169.254.53.53`、`127.0.0.153`，支持直查 MagicDNS 与防回环自连清洗）、`endpoints`（`TierLocalManual > TierPeerManual > TierAuto` 三层排序与 `1500 ms` / `150 ms` 保护窗口并行 `ProbeParallel`）及 `dialer`（`ErrFakeIPBlocked`、MagicDNS 回退与透明 TCP/UDP 直连或 SOCKS5 拨号）。
+- 2026-12-24 检查：Go 1.27.5 / `MyGo-Helper` v0.1.0 / `golang.org/x/sys` v0.51.0 / EasyTier `etcores` 锁定版本 v2.7.2。依赖图不包含任何图形界面或业务应用包。

@@ -13,13 +13,13 @@
 
 无论用户是否安装 `Easytier-MyGo`，上述两类应用均可独立完整工作；当用户安装并运行 `Easytier-MyGo` 后，无需重新配对设备，也不会改变本机 `NodeID`，即可自动升级获得多引擎组网与 Tailscale 互通能力。
 
-## 2. 统一 `4x4` `NodeID`、Android 跨 APK 身份共识与 `Kyokai` 旧 ID 平滑升级
+## 2. 统一 `4x4` `NodeID`、Android 跨 APK 身份共识与旧版 9 位 ID 平滑迁移
 
 ### 2.1 计算本机 `NodeID` 与解析单输入框连接目标
 
 每台设备对外统一展示唯一一个 64 位 `NodeID`，标准排版为四组 4 位小写十六进制字符（如 `e4a9 1c08 7b3d 2f10`）。卸载重装应用、清空应用配置或在桌面用户态与特权助手之间切换运行方式均不会改变 `NodeID`，仅在重装操作系统（或手机恢复出厂设置）时才会重新生成。各应用自身的密码学认证私钥（`Ed25519`、`ML-DSA-65`、ECDSA、TLS 1.3 证书）必须继续保存在各自独立的 CSPRNG 随机密钥文件中，严禁由 `NodeID` 派生私钥。
 
-当界面提供“单输入框”同时支持输入 `4x4` `NodeID`、`Kyokai` 旧版 9 位数字 ID 或直连 IP / 域名 / URL 时，统一调用 `nodeid.ParseTarget` 无歧义分类：
+当界面提供“单输入框”同时支持输入 `4x4` `NodeID`、旧版 9 位十进制主机 ID（`nodeid.KindLegacyKyokaiID`）或直连 IP / 域名 / URL 时，统一调用 `nodeid.ParseTarget` 无歧义分类：
 
 ```go
 package netsetup
@@ -46,7 +46,7 @@ func InitIdentityAndParseInput(userInput string) error {
 	case nodeid.KindNodeID:
 		// Dial peer by 64-bit unified NodeID (target.NodeID)
 	case nodeid.KindLegacyKyokaiID:
-		// 9-digit legacy Kyokai ID (target.LegacyID, e.g. "482916735")
+		// 9-digit legacy host ID (target.LegacyID, e.g. "482916735")
 	case nodeid.KindAddress:
 		// Direct IPv4, [IPv6], host:port, .local, .ts.net, .et.net, or URL (target.Address)
 	}
@@ -66,22 +66,22 @@ func InitIdentityAndParseInput(userInput string) error {
    - 若本应用是该手机上安装的第一个 MyGo 应用，则由 `HMAC-SHA256("mygo/node-id/v1", "android\x00" + lower(self_android_id))[:8]` 生成初始 `node_id` 与时间戳，后续安装的任何兄弟应用都会自动继承同一 `NodeID`。
    - Android 启动初始化阶段先通过 `nodeid.RegisterAndroidProvider(...)` 注入共识结果，随后业务层调用 `nodeid.LocalNodeID()` 即可与桌面端保持完全统一的代码路径。
 
-### 2.3 `Kyokai` 旧版 9 位数字 ID 隐藏兼容与控制端原地自动升级
+### 2.3 旧版 9 位数字主机 ID 隐藏兼容与控制端原地自动升级
 
-`Kyokai` 在全面切换至 `4x4` `NodeID` 的同时，确保旧版 `<= v1.5.4` 客户端零失联且已保存密码免重新输入：
+原先使用 9 位十进制主机 ID（`nodeid.KindLegacyKyokaiID`）的应用在全面切换至 `4x4` `NodeID` 时，可通过以下机制保持对旧版控制端零失联且已保存凭据免重新输入：
 
-1. **旧 9 位 ID 收拢至设置页**：`Kyokai` 主界面、连接输入框提示与设备历史卡片**仅展示 `4x4` `NodeID`**。原由 `Ed25519` 公钥派生的 9 位十进制 ID（如 `482 916 735`）仅在**设置 › 兼容性 › 旧版兼容 ID**中只读展示，并通过 `ServiceRegistration.Meta["kyokai_legacy_id"]` 登记，供未升级的旧控制端继续按 9 位 ID 拨入。
-2. **智能按需保留旧版 1.5 主机名广播**：Android 端 `Kyokai`（纯控制端）以及未开启“允许被控”的桌面端 `Kyokai` 将 `KeepLegacyHostBroadcast` 设为 `false`，检测到 `Easytier-MyGo` 已连接相同网络时立即 100% 停用内置 EasyTier。开启了“允许被控”的桌面端默认设置 `KeepLegacyHostBroadcast: true`，保留轻量被控实例继续广播 `hostname = "Kyokai-<9位旧ID>"` 以防远端无人值守主机升级后与旧版 1.5 控制端失联，同时外出连接优先走 App 组网助手；当所有已授权 `trusted_devices` 均使用新协议连接过后，设置页提示用户可一键关闭该兼容广播。
-3. **控制端历史记录原地自动升级（In-Place Promotion）**：新版 `HostHello` / `ClientHello` 在 `Ed25519 + ML-DSA-65` 双重签名保护下携带 8 字节 `mygo_node_id`。当新版控制端连接（或发现）一台此前以 9 位旧 ID 保存的被控端并验签确认其 `mygo_node_id` 后，立即在原子事务内将 `secrets.bin`（`known_hosts`、`saved.<id>`、`saved_password.<id>`）与 `gui.json`（`Viewers`、`ServiceViewers`、`Aliases`、`Uses`、`Terminals`、`DisplayProfiles`）的主键从 9 位旧 ID 原地升级替换为 `16-hex` `NodeID`（内部保留 `legacy_id` 防重映射），所有已保存密码、SSH/RDP 凭据与多屏配置无缝继承。
+1. **旧 9 位 ID 收拢至设置页**：应用主界面、连接输入框提示与设备历史卡片**仅展示 `4x4` `NodeID`**。原由 `Ed25519` 公钥派生的 9 位十进制 ID（如 `482 916 735`）仅在**设置 › 兼容性 › 旧版兼容 ID**中只读展示，并通过 `ServiceRegistration.Meta["kyokai_legacy_id"]` 登记，使旧版控制端仍可通过 `bridge.ResolveQuery{MetaKey: "kyokai_legacy_id", MetaValue: "482916735"}` 解析已升级的被控主机。
+2. **智能按需保留旧版主机名广播（`KeepLegacyHostBroadcast`）**：纯控制端构建（如移动端控制端）以及未开启远程被控的桌面端将 `KeepLegacyHostBroadcast` 设为 `false`，检测到 `Easytier-MyGo` 已连接相同网络时立即 100% 停用内置 EasyTier。开启了远程被控的桌面端默认设置 `KeepLegacyHostBroadcast: true`，保留轻量被控实例继续向未升级的旧控制端广播旧版网格主机名，同时外出连接优先走 App 组网助手；当所有已授权受信任设备均使用新协议连接过后，设置页提示用户可一键关闭该兼容广播。
+3. **控制端历史记录原地自动升级（In-Place Promotion）**：握手报文在主机 `Ed25519 + ML-DSA-65` 双重签名保护下携带 8 字节 `mygo_node_id`。当新版控制端连接（或发现）一台此前以 9 位旧 ID 保存的被控主机并验签确认其 `mygo_node_id` 后，立即在原子事务内将本地已保存主机凭据、已知主机公钥指纹、自定义别名与显示配置的主键从 9 位旧 ID 原地升级替换为 `16-hex` `NodeID`（内部保留 `legacy_id` 防重映射）。
 
 ## 3. 接入 EasyTier MyGo “App 组网助手”（`mygo-netbridge/v1`）
 
-当本机安装并运行了开启 **App 组网助手** 的 **EasyTier MyGo** 时，兄弟应用通过 `github.com/YuanZhe-99/MyGo-Network/bridge` 自动挂接：
+当本机安装并运行了开启 **App 组网助手** 的 **EasyTier MyGo** 时，支持该功能的应用通过 `github.com/YuanZhe-99/MyGo-Network/bridge` 自动挂接：
 
 - **桌面端（`bridge.sock`）**：`bridge.NewDefaultClient()` 按序探测 `bridge.DefaultSocketPaths()`（优先连接特权助手的 `SystemSocketPath()`，未安装助手时自动回退至当前用户守护进程的 `UserSocketPath()`）。`bridge.sock` 与 `Easytier-MyGo` 的管理套接字 `ctl.sock` 严格物理隔离：由 `MyGo-Helper/localipc` 校验当前桌面用户身份，绝不暴露 `network_secret` 或 `tailscaled.state`，在**免授权**（`DataplaneUserspaceSOCKS5`）、**随界面**与**后台服务**（`DataplaneTUN` 或 `DataplaneUserspaceSOCKS5`）下体验完全一致。
-- **Android 端（`BridgeService` + `Os.socketpair` 双数据面完整版）**：在 Android 初始化时通过 `bridge.RegisterPlatformDialer` 注册 Binder `Os.socketpair(AF_UNIX, SOCK_STREAM)` 拨号器。以 `BIND_AUTO_CREATE` 绑定 `com.yuanzhe.easytiermygo.BridgeService` 可在后台无界面拉起 `Easytier-MyGo`（`HostImpl.startHeadless`）、校验调用方官方多证书 SHA-256 白名单、在绑定期间自动豁免 Android 12+ 后台进程冻结器（Cached-App Freezer），并在**零本地 `127.0.0.1` 端口暴露**的前提下同时支持两种数据面：
-  - **模式 A（`DataplaneAndroidVPN`）**：`MyGoVpnService` 持有系统 `tun0`（默认将 `com.yuanzhe.*` 官方兄弟应用纳入路由并上报 `Status.CallerRouted = true`），外出连接可直接通过系统内核路由或 `OpenSOCKS5` 访问虚拟网。
-  - **模式 B（`DataplaneAndroidUserspace`，与 Clash 等第三方 VPN 100% 共存）**：当 Clash、Sing-box 等应用抢占系统唯一 `VpnService` 触发 `onRevoke()`，或用户在 `Easytier-MyGo` 中开启**“仅作为 App 组网助手运行（不占系统 VPN）”**时，`Easytier-MyGo` 保持 `libeasytier_ffi.so`、`tsnet` 与 `netmux` 在纯用户态内存 gVisor `UserspaceStack` 上持续运行。业务应用的外出 TCP（`CONNECT`）与 UDP（`UDP ASSOCIATE` 流内长度前缀 RFC 1928 帧）全部经由 `client.OpenSOCKS5` 穿透，而通过 `RegisterServiceSession` 登记的本机监听端口则直接通过 `client.ListenInbound` 接收远端入站虚拟连接！
+- **Android 端（`BridgeService` + `Os.socketpair` 双数据面完整版）**：在 Android 初始化时通过 `bridge.RegisterPlatformDialer` 注册 Binder `Os.socketpair(AF_UNIX, SOCK_STREAM)` 拨号器。以 `BIND_AUTO_CREATE` 绑定 `com.yuanzhe.easytiermygo.BridgeService` 可在后台无界面拉起 `Easytier-MyGo`（`HostImpl.startHeadless`）、校验调用方 APK 当前全部活跃签名证书是否在官方 MyGo SHA-256 白名单内、在绑定期间自动豁免 Android 12+ 后台进程冻结器（Cached-App Freezer），并在**零本地 `127.0.0.1` 端口暴露**的前提下同时支持两种数据面：
+  - **模式 A（`DataplaneAndroidVPN`）**：`MyGoVpnService` 持有系统 `tun0`（默认将官方同系列应用纳入路由并上报 `Status.CallerRouted = true`），外出连接可直接通过系统内核路由或 `OpenSOCKS5` 访问虚拟网。
+  - **模式 B（`DataplaneAndroidUserspace`，与 Clash 等第三方 VPN 100% 共存）**：当 Clash、Sing-box 等应用抢占系统唯一 `VpnService` 触发 `onRevoke()`，或用户在 `Easytier-MyGo` 中开启**无系统 VPN 协同模式**时，`Easytier-MyGo` 保持 `libeasytier_ffi.so`、`tsnet` 与 `netmux` 在纯用户态内存 gVisor `UserspaceStack` 上持续运行。业务应用的外出 TCP（`CONNECT`）与 UDP（`UDP ASSOCIATE` 流内长度前缀 RFC 1928 帧）全部经由 `client.OpenSOCKS5` 穿透，而通过 `RegisterServiceSession` 登记的本机监听端口则直接通过 `client.ListenInbound` 接收远端入站虚拟连接。
 - **按需待机唤醒保活租约（`AcquireLease`）**：仅当应用退入后台仍需随时响应远端主动入站连接时（如无线设备唤醒待命或正在维持远程桌面会话），才调用 `AcquireLease` 阻止手机进入 `StateStandby` 休眠；连接关闭或应用进程意外退出时，套接字 EOF / Binder `linkToDeath` 会立即自动释放租约，绝不额外漏电。
 
 ```go
@@ -236,7 +236,7 @@ func ReconcileStandaloneMesh(
 所有 MyGo 应用（无论是对等应用还是纯客户端应用）统一通过 `netaddr`、`endpoints` 与 `dialer` 发现和拨号对端地址：
 
 1. **净化本机与对端候选地址（`netaddr`）**：
-   - `netaddr.DetectLocalEndpoints` + `netaddr.MergeBridgeStatus` 自动汇总真实局域网、`.local` mDNS、自建组网与 App 组网助手地址，同时硬编码剔除各类代理 TUN 网卡（Clash、Mihomo、Sing-box、Surge、Hiddify、V2Ray、Xray、Karing、FlClash）、`198.18.0.0/15` Fake-IP、Docker/WSL/VM/Waydroid 虚拟网桥，以及 EasyTier MyGo 融合与 DNS 占位哨兵地址（`100.100.100.2`、`100.100.100.53`、`100.100.100.100`、`100.100.100.101`、`fd4d:7947:6f00::1`、`169.254.53.53`、`127.0.0.153`）。
+   - `netaddr.DetectLocalEndpoints` + `netaddr.MergeBridgeStatus` 自动汇总真实局域网、`.local` mDNS、自建组网与 App 组网助手地址，同时硬编码剔除各类代理 TUN 网卡（Clash、Mihomo、Sing-box、Surge、Hiddify、V2Ray、Xray、Karing、FlClash）、移动蜂窝运营商 CGNAT 网卡（`rmnet`、`ccmni`、`pdp_ip`、`clat`、`wwan`）、`198.18.0.0/15` Fake-IP、Docker/WSL/VM/Waydroid 虚拟网桥，以及 EasyTier MyGo 融合与 DNS 占位哨兵地址（`100.100.100.2`、`100.100.100.53`、`100.100.100.100`、`100.100.100.101`、`fd4d:7947:6f00::1`、`169.254.53.53`、`127.0.0.153`）。
    - `netaddr.FilterRemoteEndpoints` 严格清洗对端上报的地址列表，除非已通过密码学验签确认对端就是本机自身（`AllowLoopback: true`），否则**绝不**采纳 `127.0.0.1` 或 `::1`，彻底杜绝用户态 `no_tun` 引擎将远端连接改写为回环来源地址所引发的自连死锁陷阱。
    - 在 Android 11+（`targetSdk 36`）上，通过 `netaddr.RegisterInterfaceProvider` + `androidbridge.ToInterfaceSnapshots` 注入 `ConnectivityManager` 链路快照，绕过系统对普通应用直接读取 `NETLINK_ROUTE` 套接字的权限封锁。
 2. **三层地址分级与并行窗口竞速（`endpoints`）**：

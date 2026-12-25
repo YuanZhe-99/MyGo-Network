@@ -8,8 +8,10 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
+import android.os.Parcelable
 import android.system.Os
 import android.system.OsConstants
+import java.io.FileDescriptor
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -43,43 +45,45 @@ class MyGoBridgeBinder(
             return false
         }
         data.enforceInterface(MyGoBridgeProtocol.INTERFACE_DESCRIPTOR)
-        val callingUid = getCallingUid()
+        val callingUid = Binder.getCallingUid()
         val callerPkg = MyGoCertAllowlist.verifyCallingUid(context, callingUid)
             ?: throw SecurityException("BridgeService rejects unauthorized caller UID $callingUid")
 
-        val fds = Os.socketpair(OsConstants.AF_UNIX, OsConstants.SOCK_STREAM, 0)
-        val serverPfd = ParcelFileDescriptor.dup(fds[0])
-        val clientPfd = ParcelFileDescriptor.dup(fds[1])
-        Os.close(fds[0])
-        Os.close(fds[1])
+        val fd0 = FileDescriptor()
+        val fd1 = FileDescriptor()
+        Os.socketpair(OsConstants.AF_UNIX, OsConstants.SOCK_STREAM, 0, fd0, fd1)
 
-        var serverDetached = false
+        var serverPfd: ParcelFileDescriptor? = null
+        var clientPfd: ParcelFileDescriptor? = null
+        var detachedServerFd = -1
         var acceptedOk = false
-        var serverFd = -1
         try {
-            serverFd = serverPfd.detachFd()
-            serverDetached = true
-            onAccepted(serverFd, callingUid, callerPkg)
+            try {
+                serverPfd = ParcelFileDescriptor.dup(fd0)
+                clientPfd = ParcelFileDescriptor.dup(fd1)
+            } finally {
+                runCatching { Os.close(fd0) }
+                runCatching { Os.close(fd1) }
+            }
+
+            val sp = checkNotNull(serverPfd)
+            val cp = checkNotNull(clientPfd)
+            detachedServerFd = sp.detachFd()
+            onAccepted(detachedServerFd, callingUid, callerPkg)
             acceptedOk = true
             reply.writeNoException()
             reply.writeInt(1)
-            clientPfd.writeToParcel(reply, ParcelFileDescriptor.PARCELABLE_WRITE_RETURN_VALUE)
+            cp.writeToParcel(reply, Parcelable.PARCELABLE_WRITE_RETURN_VALUE)
+        } catch (t: Throwable) {
+            if (!acceptedOk && detachedServerFd >= 0) {
+                runCatching { ParcelFileDescriptor.adoptFd(detachedServerFd).close() }
+            }
+            throw t
         } finally {
-            if (!serverDetached) {
-                try {
-                    serverPfd.close()
-                } catch (_: Throwable) {
-                }
-            } else if (!acceptedOk && serverFd >= 0) {
-                try {
-                    ParcelFileDescriptor.adoptFd(serverFd).close()
-                } catch (_: Throwable) {
-                }
+            if (detachedServerFd < 0) {
+                runCatching { serverPfd?.close() }
             }
-            try {
-                clientPfd.close()
-            } catch (_: Throwable) {
-            }
+            runCatching { clientPfd?.close() }
         }
         return true
     }
