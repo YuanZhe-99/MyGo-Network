@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -196,7 +197,17 @@ func (m *mockHandler) activeCounts() (int, int) {
 }
 
 func TestLiveUnixSocketAndDisconnectCleanup(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "bridge.sock")
+	// Use a short 0700 temp dir so macOS stays below the 103-byte sun_path limit
+	// and Linux/macOS satisfy localipc's strict 0700 socket directory check.
+	sockDir, err := os.MkdirTemp("", "mgb-")
+	if err != nil {
+		t.Fatalf("MkdirTemp failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	if err := os.Chmod(sockDir, 0o700); err != nil {
+		t.Fatalf("Chmod(0700) failed: %v", err)
+	}
+	sockPath := filepath.Join(sockDir, "b.sock")
 	h := newMockHandler()
 	h.watchEvents = []WatchEvent{{Kind: "status", Status: &Status{NodeID: h.nodeID, Dataplane: DataplaneTUN}}}
 
