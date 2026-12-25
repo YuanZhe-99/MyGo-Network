@@ -73,3 +73,56 @@ func TestArbitratorMatchDebounceAndLegacyFlag(t *testing.T) {
 		t.Fatalf("at t=3s disconnect: %+v, want RunStandalone", ev5[0])
 	}
 }
+
+func TestArbitratorPrecomputedPublicNetID(t *testing.T) {
+	now := time.Unix(1_700_000_100, 0)
+	arb := New(Options{
+		Debounce: 3 * time.Second,
+		Now:      func() time.Time { return now },
+	})
+
+	precomputed := netkey.EasyTierKey("sealed-rust-net", "stays-inside-secrets-bin").PublicID()
+	cfgs := []NetworkConfig{
+		{
+			ID:          "ffi-delegated",
+			PublicNetID: "  " + precomputed + "  ",
+		},
+		{
+			ID:                      "ffi-legacy",
+			PublicNetID:             precomputed,
+			KeepLegacyHostBroadcast: true,
+		},
+		{
+			ID:          "ffi-unmatched",
+			PublicNetID: "deadbeef000000000000000000000000",
+		},
+	}
+
+	hubOnline := &bridge.Status{
+		Networks: []bridge.NetworkStatus{
+			{ID: "hub-et-ffi", Kind: "easytier", Name: "sealed-rust-net", PublicNetID: precomputed, Connected: true},
+		},
+	}
+
+	ev1 := arb.Evaluate(cfgs, hubOnline)
+	if ev1[0].Decision != DelegatedToHub || !ev1[0].HubMatched || ev1[0].PublicNetID != precomputed || ev1[0].MatchedHubNetworkID != "hub-et-ffi" {
+		t.Fatalf("precomputed match failed: %+v", ev1[0])
+	}
+	if ev1[1].Decision != RunStandalone || !ev1[1].HubMatched || !ev1[1].LegacyBroadcastActive {
+		t.Fatalf("precomputed legacy broadcast failed: %+v", ev1[1])
+	}
+	if ev1[2].Decision != RunStandalone || ev1[2].HubMatched {
+		t.Fatalf("precomputed unmatched failed: %+v", ev1[2])
+	}
+
+	// Verify disconnect debounce also applies to precomputed PublicNetID configs.
+	ev2 := arb.Evaluate(cfgs, nil)
+	if ev2[0].Decision != DelegatedToHub || !ev2[0].DebouncePending {
+		t.Fatalf("expected debounce pending on disconnect, got %+v", ev2[0])
+	}
+	now = now.Add(3 * time.Second)
+	ev3 := arb.Evaluate(cfgs, nil)
+	if ev3[0].Decision != RunStandalone || ev3[0].DebouncePending {
+		t.Fatalf("expected RunStandalone after debounce expiry, got %+v", ev3[0])
+	}
+}

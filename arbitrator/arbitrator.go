@@ -30,12 +30,15 @@ const (
 )
 
 // NetworkConfig describes one EasyTier network configured inside a sibling MyGo app.
-// Notes: Secret is hashed locally via netkey.EasyTierKey(Name, Secret).PublicID()
+// Notes: When PublicNetID is provided (precomputed by an isolated or FFI core such as
+// Rust), Evaluate matches it directly so Secret never has to cross process or FFI
+// boundaries. Otherwise Secret is hashed locally via netkey.EasyTierKey(Name, Secret).PublicID()
 // and is never transmitted to or shared with the hub.
 type NetworkConfig struct {
 	ID                      string
 	Name                    string
 	Secret                  string
+	PublicNetID             string
 	KeepLegacyHostBroadcast bool
 }
 
@@ -114,7 +117,10 @@ func (a *Arbitrator) Evaluate(configs []NetworkConfig, hub *bridge.Status) []Eva
 	activeKeys := make(map[string]struct{}, len(configs))
 	out := make([]Evaluation, 0, len(configs))
 	for _, cfg := range configs {
-		pub := netkey.EasyTierKey(cfg.Name, cfg.Secret).PublicID()
+		pub := strings.ToLower(strings.TrimSpace(cfg.PublicNetID))
+		if pub == "" {
+			pub = netkey.EasyTierKey(cfg.Name, cfg.Secret).PublicID()
+		}
 		stateKey := cfg.ID
 		if stateKey == "" {
 			stateKey = pub

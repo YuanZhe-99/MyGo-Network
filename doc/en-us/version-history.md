@@ -1,5 +1,10 @@
 # Version history
 
+## 0.1.2 (2026-12-25)
+
+- **Precomputed `PublicNetID` arbitration without crossing FFI with secrets** (`arbitrator`): added optional `NetworkConfig.PublicNetID` so isolated or FFI-backed cores (such as Rust engines holding `network_secret` inside an encrypted store) can pass precomputed non-reversible `netkey.PublicID()` digests directly to `Arbitrator.Evaluate` instead of exporting plaintext secrets across FFI boundaries.
+- Checked 2026-12-25: Go 1.27.5 / `MyGo-Helper` v0.1.0 / `golang.org/x/sys` v0.51.0 / EasyTier `etcores` pin v2.7.2.
+
 ## 0.1.1 (2026-12-25)
 
 - **Android Kotlin Binder template compatibility** (`androidbridge/android/MyGoBridgeClient.kt`): aligned `MyGoBridgeBinder.onTransact` with Android's 5-argument `Os.socketpair(AF_UNIX, SOCK_STREAM, 0, fd0, fd1)` signature (with leak-free `FileDescriptor` closing), explicit `Binder.getCallingUid()`, and `Parcelable.PARCELABLE_WRITE_RETURN_VALUE` so consumer Android Gradle builds compile cleanly across target SDKs.

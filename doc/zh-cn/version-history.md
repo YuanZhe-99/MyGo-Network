@@ -1,5 +1,10 @@
 # 版本历史
 
+## 0.1.2（2026-12-25）
+
+- **支持预计算 `PublicNetID` 仲裁以避免密钥跨 FFI 边界传递**（`arbitrator`）：在 `NetworkConfig` 中新增可选字段 `PublicNetID`，使独立进程或 FFI 核心（例如将 `network_secret` 密封保存在加密凭据库中的 Rust 引擎）可直接向 `Arbitrator.Evaluate` 传入不可逆的 `netkey.PublicID()` 摘要，无需将明文网络密钥传出 FFI 边界。
+- 2026-12-25 检查：Go 1.27.5 / `MyGo-Helper` v0.1.0 / `golang.org/x/sys` v0.51.0 / EasyTier `etcores` 锁定版本 v2.7.2。
+
 ## 0.1.1（2026-12-25）
 
 - **Android Kotlin Binder 模板兼容性修复**（`androidbridge/android/MyGoBridgeClient.kt`）：将 `MyGoBridgeBinder.onTransact` 对齐至 Android 五参数 `Os.socketpair(AF_UNIX, SOCK_STREAM, 0, fd0, fd1)` 签名（确保 `FileDescriptor` 无泄漏关闭）、显式 `Binder.getCallingUid()` 及 `Parcelable.PARCELABLE_WRITE_RETURN_VALUE`，保障消费端 Android Gradle 构建在各目标 SDK 下编译通过。
