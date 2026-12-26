@@ -1,5 +1,10 @@
 # Version history
 
+## 0.3.1 (2026-12-26)
+
+- Rank and merge remote addresses before applying capacity limits. Manual entries take priority and spare slots cover distinct networks, including overlapping addresses. A discarded scoped route can no longer reappear as a direct fallback.
+- Checked Go `1.27.5`, MyGo-Helper `v0.1.2`, `golang.org/x/sys` `v0.51.0` and EasyTier `v2.7.2`, unchanged.
+
 ## 0.3.0 (2026-12-26)
 
 - Added `orchestrator` for network ownership, generation changes, active streams and shutdown. The bridge now carries per-network paths, scoped SOCKS5 receipts, passive capability updates and port-specific evidence for native loopback delivery.

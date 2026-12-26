@@ -7,7 +7,7 @@ This guide walks through installing `MyGo-Network`, choosing the right integrati
 Require `MyGo-Network` in a Go **1.27.5+** module:
 
 ```sh
-go get github.com/YuanZhe-99/MyGo-Network@v0.3.0
+go get github.com/YuanZhe-99/MyGo-Network@v0.3.1
 ```
 
 Choose one of two integration profiles depending on how your application communicates:

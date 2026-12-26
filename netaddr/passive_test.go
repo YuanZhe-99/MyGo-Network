@@ -3,7 +3,9 @@ package netaddr
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -64,6 +66,22 @@ func TestNetworkScopedEndpoints(t *testing.T) {
 	got := FilterRemoteEndpoints(adv, FilterOptions{LocalIPs: map[string]bool{}})
 	if len(got) != 2 || got[0].NetworkID == got[1].NetworkID {
 		t.Fatalf("paths were collapsed: %v => %v", adv, got)
+	}
+}
+
+// TestBridgeAdvertisementCapacity protects a scoped address when direct addresses fill the list.
+func TestBridgeAdvertisementCapacity(t *testing.T) {
+	var local []AdvertisedEndpoint
+	for i := range maxAdvertisedEndpoints {
+		local = append(local, AdvertisedEndpoint{Addr: fmt.Sprintf("10.1.1.%d:443", i+1), Kind: KindLAN})
+	}
+	local[0].Manual = true
+	st := &bridge.Status{Networks: []bridge.NetworkStatus{{ID: "other", Connected: true, SelfIPv4: "10.1.1.1"}}}
+	got := MergeBridgeStatus(local, "443", st)
+	if len(got) != maxAdvertisedEndpoints || !got[0].Manual || !slices.ContainsFunc(got, func(ep AdvertisedEndpoint) bool {
+		return ep.NetworkID == "other" && ep.Addr == local[0].Addr
+	}) {
+		t.Fatal("manual or scoped path lost at the advertisement limit")
 	}
 }
 

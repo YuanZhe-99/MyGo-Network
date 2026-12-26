@@ -195,6 +195,11 @@ official EasyTier release manifest in `etcores` (`PinnedTag`) current and verifi
 
 ## Verification
 
+Start with cacheable tests for changed packages, e.g. `go test ./arbitrator`. Keep Go
+caches by default. Scope `-count=1` to tests requiring a fresh run and avoid routine
+uncached `./...` sweeps. Put temporary traces in `t.TempDir()` and close handles in
+cleanup. Full verification, CI and release checks remain unchanged.
+
 ```sh
 gofmt -l .
 go vet ./...

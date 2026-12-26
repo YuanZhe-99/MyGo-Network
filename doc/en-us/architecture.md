@@ -51,6 +51,8 @@ Applications built on `MyGo-Network` combine up to three transport channels unde
 
 ## Three-tier endpoint ranking and overlay-aware dialing
 
+Remote paths are merged by network and address before the 24-path limit applies. Manual addresses take priority. Remaining slots cover the best candidate from each network and then additional ranked paths. Bridge advertisements use the same allocation policy with 16 slots. An active scoped address that falls outside the limit cannot become an unscoped fallback.
+
 - **Tiered selection (`endpoints`)**: Ranks peer candidates across `TierLocalManual` (Tier 1, local user override), `TierPeerManual` (Tier 2, peer-published WAN/DDNS endpoint), and `TierAuto` (Tier 3, App Network Assistant overlay IPs/scoped domains, standalone mesh IPs, verified LAN/mDNS). `ProbeParallel` races candidates concurrently with a `1500 ms` cross-tier grace window and a `150 ms` intra-tier grace window so lower-latency higher-priority paths win deterministically without stalling on dead addresses.
 - **Direct TCP and UDP**. `DialContext` and `DialUDP` apply the same DNS policy to user-entered and discovered names. Bare overlay zones are invalid destinations. For overlay hosts, use `HubDNSAddr` when available. Otherwise `*.ts.net` and `*.et.net` use their respective MagicDNS resolvers and `*.mygo.internal` fails. A failed or fully filtered answer ends the lookup. Only ordinary names use `SystemLookupIP`. Fake-IP literals are rejected before route selection.
 - **Proxied TCP and UDP**. SOCKS5 carries the original name in `CONNECT` or in each RFC 1928 UDP datagram. The proxy resolves it. A zero bound address and port select in-band framing with a big-endian 16-bit length on the upgraded stream. A failed proxy upgrade ends the attempt.

@@ -7,7 +7,7 @@
 在基于 **Go 1.27.5+** 的模块中引入 `MyGo-Network`：
 
 ```sh
-go get github.com/YuanZhe-99/MyGo-Network@v0.3.0
+go get github.com/YuanZhe-99/MyGo-Network@v0.3.1
 ```
 
 根据应用的通信定位选择对应的接入形态：

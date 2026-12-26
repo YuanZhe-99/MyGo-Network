@@ -162,6 +162,14 @@ func (p PeerEndpoints) Ranked() []Candidate {
 		})
 	}
 
+	// An omitted scoped address cannot become a direct fallback by overflowing the cap.
+	if active != "" && !represented {
+		for _, ep := range remoteNorm {
+			if strings.EqualFold(ep.Addr, active) {
+				return out
+			}
+		}
+	}
 	// Preserve a valid ActiveAddr fallback if not already represented.
 	if active != "" && !represented {
 		appendUnique(Candidate{

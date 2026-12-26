@@ -7,6 +7,7 @@ package netaddr
 import (
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -503,9 +504,9 @@ func EndpointKindRank(kind string) int {
 	}
 }
 
-// NormalizeEndpoints cleans, deduplicates (preferring higher-priority provenance
-// and richer overlay network kinds), and caps remote Endpoint entries while
-// dropping invalid proxy/sentinel/reserved IP literals and bare overlay DNS zones.
+// NormalizeEndpoints filters and merges all sources before applying the remote path cap.
+// Uncrowded lists retain their input order. At capacity, manual choices take priority
+// and each remaining network gets a representative before extra paths are admitted.
 func NormalizeEndpoints(in []Endpoint) []Endpoint {
 	byKey := map[[2]string]int{}
 	out := make([]Endpoint, 0, len(in))
@@ -544,11 +545,79 @@ func NormalizeEndpoints(in []Endpoint) []Endpoint {
 			}
 			continue
 		}
-		if len(out) >= maxPeerEndpoints {
-			continue
-		}
 		byKey[key] = len(out)
 		out = append(out, ep)
+	}
+	if len(out) <= maxPeerEndpoints {
+		return out
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		ra, rb := EndpointSourceRank(a.Source), EndpointSourceRank(b.Source)
+		if ra != rb && min(ra, rb) <= 1 {
+			return ra < rb
+		}
+		if a.Reachable != b.Reachable {
+			return a.Reachable
+		}
+		if !a.Reachable && (a.LastVerifiedAt == 0) != (b.LastVerifiedAt == 0) {
+			return a.LastVerifiedAt == 0
+		}
+		if a.Reachable && a.RTTMs != b.RTTMs {
+			if a.RTTMs == 0 || b.RTTMs == 0 {
+				return a.RTTMs > 0
+			}
+			return a.RTTMs < b.RTTMs
+		}
+		if a.LastVerifiedAt != b.LastVerifiedAt {
+			return a.LastVerifiedAt > b.LastVerifiedAt
+		}
+		if ra != rb {
+			return ra < rb
+		}
+		if ka, kb := EndpointKindRank(a.Kind), EndpointKindRank(b.Kind); ka != kb {
+			return ka < kb
+		}
+		if a.NetworkID != b.NetworkID {
+			return a.NetworkID < b.NetworkID
+		}
+		return strings.ToLower(a.Addr) < strings.ToLower(b.Addr)
+	})
+	return limitNetworks(out, maxPeerEndpoints, func(ep Endpoint) (string, bool) {
+		return ep.NetworkID, ep.Source == SourceLocalManual || ep.Source == SourcePeerManual
+	})
+}
+
+// limitNetworks retains the ranked order and reserves the best path of each network
+// after the leading manual choices. Empty scope represents the direct path group.
+func limitNetworks[T any](ranked []T, limit int, classify func(T) (string, bool)) []T {
+	if len(ranked) <= limit {
+		return ranked
+	}
+	seen := make(map[string]bool, limit)
+	keep := make(map[int]bool, limit)
+	for i, item := range ranked {
+		id, manual := classify(item)
+		if manual || !seen[id] {
+			seen[id], keep[i] = true, true
+			if len(keep) == limit {
+				break
+			}
+		}
+	}
+	spare := limit - len(keep)
+	out := make([]T, 0, limit)
+	for i, item := range ranked {
+		if !keep[i] {
+			if spare == 0 {
+				continue
+			}
+			spare--
+		}
+		out = append(out, item)
+		if len(out) == limit {
+			break
+		}
 	}
 	return out
 }

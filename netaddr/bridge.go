@@ -247,10 +247,9 @@ func mergeBridgeStatusWithContext(ctx context.Context, eps []AdvertisedEndpoint,
 		}
 		return strings.ToLower(out[i].Addr) < strings.ToLower(out[j].Addr)
 	})
-	if len(out) > maxAdvertisedEndpoints {
-		out = out[:maxAdvertisedEndpoints]
-	}
-	return out
+	return limitNetworks(out, maxAdvertisedEndpoints, func(ep AdvertisedEndpoint) (string, bool) {
+		return ep.NetworkID, ep.Manual
+	})
 }
 
 // defaultLocalHostLabel supplies a local label for explicit overlay name recovery.
