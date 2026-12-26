@@ -25,15 +25,35 @@ jobs:
         run: |
           sudo chmod a+rw /dev/kvm
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'emulator' 'system-images;android-35;google_apis;x86_64'
-          echo no | avdmanager create avd -n bridge -k 'system-images;android-35;google_apis;x86_64'
+          sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;35.0.0' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          echo no | avdmanager create avd --force -n bridge --device pixel_6 -k 'system-images;android-35;google_apis;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          df -h "$HOME"
+      - name: Build the bridge and test APKs
+        run: gradle --no-daemon --max-workers=2 assembleDebug assembleDebugAndroidTest
       - name: Run bridge regression tests
+        env:
+          ANDROID_SERIAL: emulator-5554
         run: |
-          "$ANDROID_HOME/emulator/emulator" -avd bridge -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd bridge -port 5554 -accel on -cores 2 -memory 2048 \
+            -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -no-skin \
+            -gpu swiftshader -feature -Vulkan -camera-back none -camera-front none \
+            > "$RUNNER_TEMP/emulator.log" 2>&1 &
           emulator_pid=$!
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
-          timeout 300 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 2; done'
-          gradle connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.mygo.BridgeRegressionTest
+          deadline=$((SECONDS + 420))
+          until timeout 8 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' | grep -qx 1; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= deadline )); then
+              tail -n 100 "$RUNNER_TEMP/emulator.log"
+              adb devices -l
+              exit 1
+            fi
+            sleep 3
+          done
+          adb shell getprop ro.build.version.sdk
+          gradle --no-daemon --max-workers=2 connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.mygo.BridgeRegressionTest
       - name: Require executed bridge tests
         run: |
           python3 - <<'PY'
