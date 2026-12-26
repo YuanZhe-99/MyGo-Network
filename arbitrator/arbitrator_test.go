@@ -8,6 +8,73 @@ import (
 	"github.com/YuanZhe-99/MyGo-Network/netkey"
 )
 
+// TestReplacementDoesNotInheritDelegation protects edits that reuse a profile ID.
+func TestReplacementDoesNotInheritDelegation(t *testing.T) {
+	a := New(Options{})
+	profiles := []NetworkConfig{{ID: "same", PublicNetID: "alpha"}}
+	st := &bridge.Status{Networks: []bridge.NetworkStatus{{ID: "first", PublicNetID: "alpha", Connected: true}, {ID: "second", PublicNetID: "alpha", Connected: true}}}
+	if e := a.Evaluate(profiles, st)[0]; e.MatchedHubNetworkID != "first" {
+		t.Errorf("ignored supplied priority: %+v", e)
+	}
+	profiles[0].PublicNetID = "beta"
+	if e := a.Evaluate(profiles, st)[0]; e.Decision != RunStandalone || e.DebouncePending {
+		t.Errorf("stale delegation: %+v", e)
+	}
+}
+
+// TestDuplicateNetworkSelectsCapableCandidate checks stable priority independently for each role.
+func TestDuplicateNetworkSelectsCapableCandidate(t *testing.T) {
+	a := New(Options{})
+	client := bridge.NetworkStatus{ID: "out", PublicNetID: "shared", Connected: true, CapabilitiesKnown: true}
+	server := client
+	server.ID, server.InboundTCP = "both", true
+	cfg := []NetworkConfig{{ID: "viewer", PublicNetID: "shared"}, {ID: "host", PublicNetID: "shared", RequireInboundTCP: true}}
+	for _, nets := range [][]bridge.NetworkStatus{{client, server}, {server, client}} {
+		got := a.Evaluate(cfg, &bridge.Status{Networks: nets})
+		if got[0].MatchedHubNetworkID != nets[0].ID || got[1].MatchedHubNetworkID != server.ID || got[1].Decision != DelegatedToHub {
+			t.Fatalf("wrong candidate: %+v", got)
+		}
+	}
+}
+
+// TestRoleChangeDuringDisconnectDebounce rejects stale delegation when listener requirements change.
+func TestRoleChangeDuringDisconnectDebounce(t *testing.T) {
+	a := New(Options{})
+	cfg := []NetworkConfig{{ID: "mode", PublicNetID: "shared"}}
+	a.Evaluate(cfg, &bridge.Status{Networks: []bridge.NetworkStatus{{ID: "out", PublicNetID: "shared", Connected: true, CapabilitiesKnown: true}}})
+	if !a.Evaluate(cfg, nil)[0].DebouncePending {
+		t.Fatal("missing disconnect grace")
+	}
+	cfg[0].RequireInboundTCP = true
+	if got := a.Evaluate(cfg, nil)[0]; got.Decision != RunStandalone || got.DebouncePending {
+		t.Fatal("new listener inherited old delegation")
+	}
+}
+
+// TestPerNetworkInbound prevents a global route from satisfying another network's listener requirement.
+func TestPerNetworkInbound(t *testing.T) {
+	a := New(Options{})
+	h := &bridge.Status{CallerRouted: true, Networks: []bridge.NetworkStatus{{ID: "a", PublicNetID: "a", Connected: true, CapabilitiesKnown: true}, {ID: "b", PublicNetID: "b", Connected: true, CapabilitiesKnown: true, InboundTCP: true}}}
+	cfg := []NetworkConfig{{ID: "one", PublicNetID: "a", RequireInboundTCP: true}, {ID: "two", PublicNetID: "b", RequireInboundTCP: true}}
+	if out := a.Evaluate(cfg, h); out[0].Decision != RunStandalone || out[1].Decision != DelegatedToHub {
+		t.Fatal(out)
+	}
+}
+
+// TestDelegationRequiresInbound checks both roles on an outbound-only data plane.
+func TestDelegationRequiresInbound(t *testing.T) {
+	a := New(Options{})
+	cfg := []NetworkConfig{{ID: "server", PublicNetID: "net", RequireInboundTCP: true}, {ID: "client", PublicNetID: "net"}}
+	h := &bridge.Status{Dataplane: bridge.DataplaneUserspaceSOCKS5, Networks: []bridge.NetworkStatus{{ID: "one", PublicNetID: "net", Connected: true}}}
+	if e := a.Evaluate(cfg, h); e[0].Decision != RunStandalone || e[1].Decision != DelegatedToHub {
+		t.Fatalf("bad delegation: %+v", e)
+	}
+	h.Capabilities = []string{bridge.CapabilityListenTCP}
+	if e := a.Evaluate(cfg, h); e[0].Decision != DelegatedToHub {
+		t.Fatal("ready entry did not delegate")
+	}
+}
+
 func TestArbitratorMatchDebounceAndLegacyFlag(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	arb := New(Options{

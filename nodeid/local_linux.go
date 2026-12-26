@@ -16,7 +16,7 @@ func computeLocalNodeID(_ func() (NodeID, error)) (NodeID, error) {
 		if err != nil {
 			continue
 		}
-		if id := strings.TrimSpace(string(data)); id != "" {
+		if id := strings.TrimSpace(string(data)); validMachineID(id) {
 			return Derive("linux", id), nil
 		}
 	}

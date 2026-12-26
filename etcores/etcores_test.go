@@ -74,9 +74,15 @@ func TestInstallVerifyEnsureAndFailureSafety(t *testing.T) {
 	})
 
 	var downloads atomic.Int32
-	var payload []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		downloads.Add(1)
+		payload := goodZip
+		switch r.URL.Path {
+		case "/missing":
+			payload = missingCLIZip
+		case "/slip":
+			payload = slipZip
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(payload)
 	}))
@@ -85,7 +91,6 @@ func TestInstallVerifyEnsureAndFailureSafety(t *testing.T) {
 	baseDir := filepath.Join(t.TempDir(), "cores")
 
 	// 1. Checksum mismatch leaves nothing installed.
-	payload = goodZip
 	badAsset := Asset{
 		Tag:    PinnedTag,
 		GOOS:   runtime.GOOS,
@@ -102,14 +107,12 @@ func TestInstallVerifyEnsureAndFailureSafety(t *testing.T) {
 	}
 
 	// 2. Missing CLI binary leaves nothing installed.
-	payload = missingCLIZip
 	missingAsset := Asset{Tag: PinnedTag, GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, Name: "missing.zip", URL: srv.URL + "/missing", SHA256: missingCLISum}
 	if _, err := Install(context.Background(), Options{BaseDir: baseDir, HTTPClient: srv.Client()}, missingAsset); !errors.Is(err, ErrMissingBinaries) {
 		t.Fatalf("expected ErrMissingBinaries, got %v", err)
 	}
 
 	// 3. Zip-Slip path rejected cleanly.
-	payload = slipZip
 	slipAsset := Asset{Tag: PinnedTag, GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, Name: "slip.zip", URL: srv.URL + "/slip", SHA256: slipSum}
 	if _, err := Install(context.Background(), Options{BaseDir: baseDir, HTTPClient: srv.Client()}, slipAsset); err == nil {
 		t.Fatal("expected Zip-Slip archive to be rejected")
@@ -117,7 +120,6 @@ func TestInstallVerifyEnsureAndFailureSafety(t *testing.T) {
 
 	// 4. Valid archive downloads, verifies, installs atomically, reports progress.
 	downloads.Store(0)
-	payload = goodZip
 	var lastProg Progress
 	goodAsset := Asset{
 		Tag:    PinnedTag,

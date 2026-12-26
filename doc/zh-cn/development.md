@@ -7,6 +7,8 @@
 
 ## 本地验证门禁
 
+`androidbridge/instrumentation` 中的 Android 仪器测试工程直接引用生产模板。连接设备或模拟器后，在该目录运行 `gradle connectedDebugAndroidTest`。CI 在 API 35 模拟器上执行 `BridgeRegressionTest`，要求每个声明的用例均有通过记录。调试构建在独立进程运行不对外导出的服务，验证 Binder 与套接字对的文件描述符交付。可控回调覆盖超时和包状态变化。Go 测试另行核对模板导出一致性。
+
 提交代码或发布版本前，在仓库根目录下设置 `GOWORK=off` 并完整运行以下检查：
 
 ```sh

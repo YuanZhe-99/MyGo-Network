@@ -47,7 +47,7 @@ func NewSocketClient(socketPath string) *Client {
 }
 
 // NewDefaultClient constructs a bridge Client that tries any registered platform
-// dialer first (e.g. Android Binder socketpair) and then desktop DefaultSocketPaths.
+// dialer exclusively, otherwise desktop DefaultSocketPaths.
 func NewDefaultClient() *Client {
 	return NewClient(func(ctx context.Context) (net.Conn, error) {
 		platformDialerMu.RLock()
@@ -109,6 +109,21 @@ func (c *Client) Resolve(ctx context.Context, q ResolveQuery) ([]PeerRecord, err
 // Watch subscribes to coalesced status and peer push events until ctx is cancelled
 // or the hub closes the stream.
 func (c *Client) Watch(ctx context.Context, onEvent func(WatchEvent)) error {
+	return c.watch(ctx, OpWatch, onEvent)
+}
+
+// WatchCapabilities subscribes to status changes without peer enumeration.
+func (c *Client) WatchCapabilities(ctx context.Context, onStatus func(Status)) error {
+	return c.watch(ctx, OpWatchCapabilities, func(ev WatchEvent) {
+		if ev.Status != nil && onStatus != nil {
+			onStatus(*ev.Status)
+		}
+	})
+}
+
+// watch consumes one ordered subscription and discards repeated revisions.
+func (c *Client) watch(ctx context.Context, op Op, onEvent func(WatchEvent)) error {
+	var revision uint64
 	conn, err := c.dialConn(ctx)
 	if err != nil {
 		return err
@@ -118,12 +133,12 @@ func (c *Client) Watch(ctx context.Context, onEvent func(WatchEvent)) error {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
-	if err := writeRequest(conn, Request{Op: OpWatch}); err != nil {
+	if err := writeRequest(conn, Request{Op: op, WatchSnapshots: op == OpWatch}); err != nil {
 		return err
 	}
-	reader := bufio.NewReaderSize(conn, maxRequestBytes)
+	reader := bufio.NewReader(conn)
 	for {
-		line, err := reader.ReadSlice('\n')
+		line, err := readLine(reader)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -138,6 +153,16 @@ func (c *Client) Watch(ctx context.Context, onEvent func(WatchEvent)) error {
 			return &APIError{Code: resp.Code, Message: resp.Error}
 		}
 		if resp.Event != nil && onEvent != nil {
+			if r := resp.Event.Revision; r != 0 {
+				if r <= revision {
+					continue
+				}
+				if !resp.Event.Full && resp.Event.Peers != nil {
+					return fmt.Errorf("%w: watch delta", errors.ErrUnsupported)
+				}
+				revision = r
+			}
+			normalizeWatchPeers(resp.Event)
 			onEvent(*resp.Event)
 		}
 	}
@@ -224,11 +249,16 @@ func (c *Client) AcquireLease(ctx context.Context, req LeaseRequest) (*Session, 
 // OpenSOCKS5 dials the hub, upgrades the connection via proxy.socks5, and returns
 // the hijacked stream ready for RFC 1928 SOCKS5 TCP CONNECT or UDP ASSOCIATE.
 func (c *Client) OpenSOCKS5(ctx context.Context) (net.Conn, error) {
+	return c.openSOCKS5(ctx, nil)
+}
+
+// openSOCKS5 verifies scope before the caller can send a SOCKS target.
+func (c *Client) openSOCKS5(ctx context.Context, scope *ForwardHeader) (net.Conn, error) {
 	conn, err := c.dialConn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	reader, resp, err := sendAndReadBuffered(ctx, conn, Request{Op: OpProxySOCKS5})
+	reader, resp, err := sendAndReadBuffered(ctx, conn, Request{Op: OpProxySOCKS5, Forward: scope})
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -237,6 +267,10 @@ func (c *Client) OpenSOCKS5(ctx context.Context) (net.Conn, error) {
 		_ = conn.Close()
 		return nil, &APIError{Code: resp.Code, Message: resp.Error}
 	}
+	if scope != nil && (resp.Forward == nil || *resp.Forward != *scope) {
+		_ = conn.Close()
+		return nil, &APIError{Code: CodeUnsupported, Message: "proxy network not confirmed"}
+	}
 	return newBufferedConn(conn, reader), nil
 }
 
@@ -244,6 +278,11 @@ func (c *Client) OpenSOCKS5(ctx context.Context) (net.Conn, error) {
 // one inbound virtual connection matching req (used in android_userspace mode).
 // Returns: the hijacked raw data stream and its ForwardHeader metadata.
 func (c *Client) AcceptInbound(ctx context.Context, req ListenRequest) (net.Conn, ForwardHeader, error) {
+	return c.acceptInbound(ctx, req, nil)
+}
+
+// acceptInbound reports a pending waiter only after the request has been sent.
+func (c *Client) acceptInbound(ctx context.Context, req ListenRequest, sent func()) (net.Conn, ForwardHeader, error) {
 	if err := ValidateListenRequest(&req); err != nil {
 		return nil, ForwardHeader{}, err
 	}
@@ -251,7 +290,7 @@ func (c *Client) AcceptInbound(ctx context.Context, req ListenRequest) (net.Conn
 	if err != nil {
 		return nil, ForwardHeader{}, err
 	}
-	reader, resp, err := sendAndReadBuffered(ctx, conn, Request{Op: OpListenAccept, Listen: &req})
+	reader, resp, err := exchangeBuffered(ctx, conn, Request{Op: OpListenAccept, Listen: &req}, sent)
 	if err != nil {
 		_ = conn.Close()
 		return nil, ForwardHeader{}, err
@@ -260,11 +299,11 @@ func (c *Client) AcceptInbound(ctx context.Context, req ListenRequest) (net.Conn
 		_ = conn.Close()
 		return nil, ForwardHeader{}, &APIError{Code: resp.Code, Message: resp.Error}
 	}
-	var hdr ForwardHeader
-	if resp.Forward != nil {
-		hdr = *resp.Forward
+	if resp.Forward == nil || ValidateForwardHeader(resp.Forward) != nil || resp.Forward.Proto != req.Proto || resp.Forward.Service != req.Service || resp.Forward.LocalPort != req.Port {
+		conn.Close()
+		return nil, ForwardHeader{}, fmt.Errorf("%w: mismatched inbound header", ErrInvalidRequest)
 	}
-	return newBufferedConn(conn, reader), hdr, nil
+	return newBufferedConn(conn, reader), *resp.Forward, nil
 }
 
 // OpenForward opens a dedicated forwarded stream announced by hdr and returns
@@ -296,12 +335,18 @@ func (c *Client) OpenForward(ctx context.Context, hdr ForwardHeader) (net.Conn, 
 // ListenInbound returns a net.Listener that accepts inbound virtual connections
 // via Client.AcceptInbound until Close is called or ctx ends.
 func (c *Client) ListenInbound(ctx context.Context, req ListenRequest) net.Listener {
+	return c.listenInbound(ctx, req, nil)
+}
+
+// listenInbound attaches an optional notification for a pending request.
+func (c *Client) listenInbound(ctx context.Context, req ListenRequest, sent func()) net.Listener {
 	lctx, cancel := context.WithCancel(ctx)
 	proto := req.Proto
 	if proto == "" {
 		proto = "tcp"
 	}
 	return &inboundListener{
+		sent:   sent,
 		client: c,
 		req:    req,
 		ctx:    lctx,
@@ -312,6 +357,7 @@ func (c *Client) ListenInbound(ctx context.Context, req ListenRequest) net.Liste
 
 // inboundListener adapts Client.AcceptInbound to the standard net.Listener interface.
 type inboundListener struct {
+	sent   func()
 	client *Client
 	req    ListenRequest
 	ctx    context.Context
@@ -325,7 +371,7 @@ func (l *inboundListener) Accept() (net.Conn, error) {
 	if l.ctx.Err() != nil {
 		return nil, ErrClosed
 	}
-	conn, hdr, err := l.client.AcceptInbound(l.ctx, l.req)
+	conn, hdr, err := l.client.acceptInbound(l.ctx, l.req, l.sent)
 	if err != nil {
 		if l.ctx.Err() != nil {
 			return nil, ErrClosed
@@ -370,6 +416,7 @@ func newSession(conn net.Conn, onClose func(net.Conn)) *Session {
 	}
 	go func() {
 		defer close(s.done)
+		defer conn.Close()
 		var b [1]byte
 		_, _ = conn.Read(b[:])
 	}()
@@ -410,6 +457,11 @@ func sendAndReadOne(ctx context.Context, conn net.Conn, req Request) (Response, 
 // sendAndReadBuffered sends req and reads one NDJSON response line, returning the
 // bufio.Reader so callers upgrading the connection never lose pipelined bytes.
 func sendAndReadBuffered(ctx context.Context, conn net.Conn, req Request) (*bufio.Reader, Response, error) {
+	return exchangeBuffered(ctx, conn, req, nil)
+}
+
+// exchangeBuffered preserves read-ahead and optionally reports a completed write.
+func exchangeBuffered(ctx context.Context, conn net.Conn, req Request, sent func()) (*bufio.Reader, Response, error) {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	if dl, ok := ctx.Deadline(); ok {
@@ -422,8 +474,11 @@ func sendAndReadBuffered(ctx context.Context, conn net.Conn, req Request) (*bufi
 		}
 		return nil, Response{}, err
 	}
-	reader := bufio.NewReaderSize(conn, maxRequestBytes)
-	line, err := reader.ReadSlice('\n')
+	if sent != nil {
+		sent()
+	}
+	reader := bufio.NewReader(conn)
+	line, err := readLine(reader)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, Response{}, ctx.Err()

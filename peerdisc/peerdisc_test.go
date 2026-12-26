@@ -506,7 +506,8 @@ func TestResolveNodeIDPipelineAndSOCKS5Routing(t *testing.T) {
 		},
 	})
 	res, err := eng2.ResolveNodeID(ctx, targetID, cli2, peerdisc.Input{
-		HubStatus: &bridge.Status{Dataplane: bridge.DataplaneAndroidUserspace},
+		AllowProbeSweep: true,
+		HubStatus:       &bridge.Status{Dataplane: bridge.DataplaneAndroidUserspace},
 		BridgePeers: []bridge.PeerRecord{
 			{DisplayName: "unverified-peer", IPv4s: []string{"100.64.0.55"}, NetworkIDs: []string{"ts-1"}},
 		},
@@ -611,11 +612,15 @@ func TestChannelLANResolveSnapshotFilterAndSuspend(t *testing.T) {
 		resolved[0].NetworkID != peerdisc.LANNetworkID || resolved[0].NetworkName != peerdisc.LANNetworkName ||
 		resolved[0].Addr != "127.0.0.1:54321" || resolved[0].Port != 54321 ||
 		resolved[0].DisplayName != "Pixel 9" || resolved[0].Platform != "android" ||
-		resolved[0].Meta["kind"] != "phone" || !resolved[0].Verified {
+		resolved[0].Meta["kind"] != "phone" || resolved[0].Verified || resolved[0].Evidence != peerdisc.EvidenceHint {
 		t.Fatalf("unexpected ChannelLAN ResolveNodeID result: %+v", resolved)
 	}
 	if elapsed >= 450*time.Millisecond {
 		t.Fatalf("expected ChannelLAN ResolveNodeID in <450ms, took %v", elapsed)
+	}
+	desktopEng.InvalidateOverlay()
+	if cached, err := desktopEng.ResolveNodeID(nil, phoneID, nil, peerdisc.Input{PassiveOnly: true}); err != nil || len(cached) != 1 || cached[0].Addr != resolved[0].Addr {
+		t.Fatal("overlay update discarded independent LAN evidence", err)
 	}
 
 	// 2. Refresh merges ChannelLAN ("lan") with ChannelBridge into deduplicated Peers + ByNetwork["lan"].

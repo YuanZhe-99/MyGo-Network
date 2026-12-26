@@ -43,6 +43,10 @@ Write clear, natural technical prose aimed at external developers rather than wo
 | cellular carrier CGNAT exclusion | 蜂窝运营商 CGNAT 网卡剔除 |
 | Fusion sentinel address | 融合占位哨兵地址 |
 | Fake-IP blocking (`ErrFakeIPBlocked`) | Fake-IP 拦截（`ErrFakeIPBlocked`） |
+| dedicated overlay DNS | 组网专用 DNS |
+| per-network capabilities | 逐网能力 |
+| network-scoped SOCKS5 | 限定网络范围的 SOCKS5 |
+| initial visibility | 初始可见性 |
 | in-place promotion (legacy 9-digit ID) | 原地自动升级（旧版 9 位兼容 ID） |
 | three-tier endpoint selection | 三层地址选路 |
 | cross-tier / intra-tier grace window | 跨层 / 同层优先等待窗口 |

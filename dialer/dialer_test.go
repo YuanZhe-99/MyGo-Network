@@ -15,6 +15,67 @@ import (
 	"github.com/YuanZhe-99/MyGo-Network/bridge"
 )
 
+// TestProxyUDPResolvesOnlyAtProxy ensures a scoped target is never resolved before the SOCKS handshake.
+func TestProxyUDPResolvesOnlyAtProxy(t *testing.T) {
+	d := New(Config{ForceProxy: true, OpenProxyConn: func(context.Context) (net.Conn, error) { return nil, net.ErrClosed }, SystemLookupIP: func(context.Context, string) ([]net.IP, error) { t.Error("unscoped DNS"); return nil, net.ErrClosed }})
+	_, _ = d.DialContext(t.Context(), "udp", "node.private.test:5000")
+	_, _, _ = d.DialUDP(t.Context(), "node.private.test:5000")
+}
+
+// TestVPNExclusion checks that only an excluded caller needs a proxy on Android VPN.
+func TestVPNExclusion(t *testing.T) {
+	for _, routed := range []bool{false, true} {
+		if RequiresProxy(bridge.Status{Dataplane: bridge.DataplaneAndroidVPN, CallerRouted: routed}) == routed {
+			t.Fatal("incorrect VPN decision")
+		}
+	}
+}
+
+// TestPrivateDNSNoSystemFallback checks that private DNS answers cannot be replaced by ordinary system answers.
+func TestPrivateDNSNoSystemFallback(t *testing.T) {
+	dns, stop := startMiniDNS(t, map[string]string{"box.zone.ts.net.": "10.1.2.3", "box.et.net.": "10.1.2.4"})
+	defer stop()
+	d := New(Config{TailscaleDNSAddr: dns, EasyTierDNSAddr: dns, SystemLookupIP: func(context.Context, string) ([]net.IP, error) {
+		t.Error("sent a private name to the system")
+		return []net.IP{net.ParseIP("192.168.2.1")}, nil
+	}})
+	for host, want := range map[string]string{"box.zone.ts.net": "10.1.2.3", "box.et.net": "10.1.2.4"} {
+		ips, err := d.resolveRealIPs(t.Context(), host, "")
+		if err != nil || len(ips) != 1 || ips[0].String() != want {
+			t.Error("unexpected DNS result", host, ips, err)
+		}
+	}
+	if ips, err := d.resolveRealIPs(t.Context(), "box.home.mygo.internal", ""); err == nil || len(ips) > 0 {
+		t.Error("accepted scope without a resolver")
+	}
+}
+
+// TestScopedDNSFirst verifies that a known overlay is never sent to the default resolver first.
+func TestScopedDNSFirst(t *testing.T) {
+	dns, stop := startMiniDNS(t, map[string]string{"box.home.mygo.internal.": "10.1.2.3"})
+	defer stop()
+	queried := false
+	d := New(Config{HubDNSAddr: dns, SystemLookupIP: func(context.Context, string) ([]net.IP, error) {
+		queried = true
+		return []net.IP{net.ParseIP("10.9.9.9")}, nil
+	}})
+	got, err := d.resolveRealIPs(t.Context(), "box.home.mygo.internal", dns)
+	if err != nil || queried || len(got) != 1 || got[0].String() != "10.1.2.3" {
+		t.Fatalf("unexpected resolver selection %v %v system=%v", got, err, queried)
+	}
+}
+
+// TestExplicitProxySkipsBridgeStatus ensures a fixed proxy does not consult the optional bridge.
+func TestExplicitProxySkipsBridgeStatus(t *testing.T) {
+	called := false
+	cli := bridge.NewClient(func(context.Context) (net.Conn, error) { called = true; return nil, net.ErrClosed })
+	d := New(Config{Bridge: cli, ForceProxy: true, OpenProxyConn: func(context.Context) (net.Conn, error) { return nil, net.ErrClosed }})
+	_, _, active := d.resolveProxyAndDNS(t.Context(), "10.9.9.9")
+	if called || !active {
+		t.Fatal("explicit routing unexpectedly probed the assistant")
+	}
+}
+
 func TestFakeIPBlocked(t *testing.T) {
 	d := New(Config{
 		SystemLookupIP: func(_ context.Context, host string) ([]net.IP, error) {

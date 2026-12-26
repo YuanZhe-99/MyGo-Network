@@ -8,7 +8,6 @@ package etcores
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/YuanZhe-99/MyGo-Helper/fsutil"
 )
@@ -33,7 +33,7 @@ const (
 	PinnedTag = "v2.7.2"
 	// CoresSubdir is the directory name holding versioned EasyTier core folders.
 	CoresSubdir = "cores"
-	// MaxAssetBytes bounds the maximum archive size downloaded into memory (200 MiB).
+	// MaxAssetBytes bounds the archive and each extracted file (200 MiB).
 	MaxAssetBytes = 200 << 20
 )
 
@@ -48,6 +48,7 @@ var (
 	ErrMissingBinaries = errors.New("etcores: archive missing easytier-core or easytier-cli")
 
 	supportedTagRe = regexp.MustCompile(`^v2\.[67]\.\d+$`)
+	targetPartRe   = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
 )
 
 // Asset describes one verifiable official EasyTier release archive.
@@ -88,6 +89,11 @@ type installManifest struct {
 	AssetName   string `json:"asset_name"`
 	SHA256      string `json:"sha256"`
 	InstalledAt int64  `json:"installed_at"`
+	ArchiveSize int64  `json:"archive_size"`
+	GOOS        string `json:"goos"`
+	GOARCH      string `json:"goarch"`
+	CoreSHA256  string `json:"core_sha256"`
+	CLISHA256   string `json:"cli_sha256"`
 }
 
 // pinnedAssets holds the official EasyTier v2.7.2 archive URLs and SHA-256 digests
@@ -214,18 +220,21 @@ func AllPinnedAssets() []Asset {
 	return out
 }
 
-// Installed lists all verified EasyTier cores present under baseDir sorted by tag.
+// Installed lists one host-compatible installation per tag, sorted by tag.
 func Installed(baseDir string) []InstalledCore {
 	entries, err := os.ReadDir(baseDir)
 	if err != nil {
 		return nil
 	}
 	var out []InstalledCore
+	seen := make(map[string]bool)
 	for _, e := range entries {
-		if !e.IsDir() || !supportedTagRe.MatchString(e.Name()) {
+		tag := strings.TrimPrefix(e.Name(), cachePrefix)
+		if !e.IsDir() || !supportedTagRe.MatchString(tag) || seen[tag] {
 			continue
 		}
-		if core, ok := FindInstalled(baseDir, e.Name()); ok {
+		seen[tag] = true
+		if core, ok := FindInstalled(baseDir, tag); ok {
 			out = append(out, core)
 		}
 	}
@@ -235,117 +244,33 @@ func Installed(baseDir string) []InstalledCore {
 	return out
 }
 
-// FindInstalled checks whether tag is unpacked with both easytier-core and
-// easytier-cli regular files inside baseDir.
+// FindInstalled returns a host-compatible installation. Use EnsureInstalled
+// to require a specific archive digest or cross-platform target.
 func FindInstalled(baseDir, tag string) (InstalledCore, bool) {
 	if !supportedTagRe.MatchString(tag) || !fsutil.SafePathComponent(tag) {
 		return InstalledCore{}, false
 	}
-	dir := filepath.Join(baseDir, tag)
-	coreBin := filepath.Join(dir, binaryName("easytier-core", runtime.GOOS))
-	cliBin := filepath.Join(dir, binaryName("easytier-cli", runtime.GOOS))
-	if !isRegularNoSymlink(coreBin) || !isRegularNoSymlink(cliBin) {
-		return InstalledCore{}, false
-	}
-	return InstalledCore{
-		Tag:        tag,
-		Dir:        dir,
-		CoreBinary: coreBin,
-		CLIBinary:  cliBin,
-	}, true
+	return findAsset(context.Background(), baseDir, Asset{Tag: tag, GOOS: runtime.GOOS, GOARCH: runtime.GOARCH})
 }
 
 // EnsureInstalled returns an already-installed verified core for asset.Tag, or
 // downloads, verifies, and atomically installs asset on demand when absent.
 // Side effects: performs an HTTPS download and filesystem install only when missing.
 func EnsureInstalled(ctx context.Context, opts Options, asset Asset) (InstalledCore, error) {
-	baseDir, err := resolveBaseDir(opts.BaseDir)
-	if err != nil {
-		return InstalledCore{}, err
-	}
-	if core, ok := FindInstalled(baseDir, asset.Tag); ok {
-		return core, nil
-	}
-	opts.BaseDir = baseDir
 	return Install(ctx, opts, asset)
 }
 
-// Install explicitly downloads asset, checks its SHA-256 digest before unpacking,
-// and atomically installs easytier-core, easytier-cli, and shared libraries into
-// baseDir/<asset.Tag>.
-// Returns: InstalledCore metadata, or ErrInvalidAsset / ErrChecksumMismatch / ErrMissingBinaries.
-// Side effects: downloads asset over HTTP(S) and writes into baseDir atomically;
-// nothing is left behind on verification failure.
+// Install reuses matching content or publishes a verified immutable generation.
+// Call AcquireInstalled instead when Remove must be blocked during execution.
 func Install(ctx context.Context, opts Options, asset Asset) (InstalledCore, error) {
-	if !validateAsset(asset) {
-		return InstalledCore{}, ErrInvalidAsset
+	c, release, err := AcquireInstalled(ctx, opts, asset)
+	if err == nil {
+		release()
 	}
-	baseDir, err := resolveBaseDir(opts.BaseDir)
-	if err != nil {
-		return InstalledCore{}, err
-	}
-	if link, err := fsutil.IsReparseOrSymlink(baseDir); err != nil {
-		return InstalledCore{}, err
-	} else if link {
-		return InstalledCore{}, fsutil.ErrSymlink
-	}
-
-	data, err := downloadArchive(ctx, opts.HTTPClient, asset.URL, asset.Size, opts.OnProgress)
-	if err != nil {
-		return InstalledCore{}, err
-	}
-	sum := sha256.Sum256(data)
-	if !strings.EqualFold(hex.EncodeToString(sum[:]), asset.SHA256) {
-		return InstalledCore{}, ErrChecksumMismatch
-	}
-
-	if err := os.MkdirAll(baseDir, 0o700); err != nil {
-		return InstalledCore{}, err
-	}
-	tmpDir, err := os.MkdirTemp(baseDir, ".install-*")
-	if err != nil {
-		return InstalledCore{}, err
-	}
-	defer os.RemoveAll(tmpDir)
-
-	targetOS := asset.GOOS
-	if targetOS == "" {
-		targetOS = runtime.GOOS
-	}
-	if err := unpackArchive(data, tmpDir, targetOS); err != nil {
-		return InstalledCore{}, err
-	}
-	manifest := installManifest{
-		Tag:         asset.Tag,
-		AssetName:   asset.Name,
-		SHA256:      strings.ToLower(asset.SHA256),
-		InstalledAt: time.Now().UTC().Unix(),
-	}
-	if err := fsutil.WriteJSON(filepath.Join(tmpDir, "manifest.json"), manifest); err != nil {
-		return InstalledCore{}, err
-	}
-
-	dst := filepath.Join(baseDir, asset.Tag)
-	if link, err := fsutil.IsReparseOrSymlink(dst); err != nil {
-		return InstalledCore{}, err
-	} else if link {
-		return InstalledCore{}, fsutil.ErrSymlink
-	}
-	if err := os.RemoveAll(dst); err != nil {
-		return InstalledCore{}, err
-	}
-	if err := os.Rename(tmpDir, dst); err != nil {
-		return InstalledCore{}, err
-	}
-	return InstalledCore{
-		Tag:        asset.Tag,
-		Dir:        dst,
-		CoreBinary: filepath.Join(dst, binaryName("easytier-core", targetOS)),
-		CLIBinary:  filepath.Join(dst, binaryName("easytier-cli", targetOS)),
-	}, nil
+	return c, err
 }
 
-// Remove deletes an installed EasyTier core tag directory inside baseDir.
+// Remove deletes all targets and generations of tag unless a lease or install is active.
 func Remove(baseDir, tag string) error {
 	if !supportedTagRe.MatchString(tag) || !fsutil.SafePathComponent(tag) {
 		return ErrInvalidAsset
@@ -354,7 +279,29 @@ func Remove(baseDir, tag string) error {
 	if err != nil {
 		return err
 	}
-	return os.RemoveAll(filepath.Join(resolved, tag))
+	if _, err := os.Lstat(resolved); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err := checkDir(resolved); err != nil {
+		return err
+	}
+	release, err := cacheLock(context.Background(), tagLock(resolved, tag), true, false)
+	if err != nil {
+		return err
+	}
+	defer release()
+	for _, name := range []string{tag, cachePrefix + tag} {
+		dir := filepath.Join(resolved, name)
+		if err := checkDir(dir); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // resolveBaseDir returns baseDir when set or falls back to SharedDir.
@@ -365,8 +312,11 @@ func resolveBaseDir(baseDir string) (string, error) {
 	return SharedDir()
 }
 
-// validateAsset ensures tag, URL, and 64-hex SHA-256 digest are well-formed.
+// validateAsset checks target path components, manifest bounds and archive metadata.
 func validateAsset(a Asset) bool {
+	if !targetPartRe.MatchString(a.GOOS) || !targetPartRe.MatchString(a.GOARCH) || a.Size < 0 || a.Size > MaxAssetBytes || len(a.Name) > 4096 || !utf8.ValidString(a.Name) {
+		return false
+	}
 	if !supportedTagRe.MatchString(a.Tag) || !fsutil.SafePathComponent(a.Tag) {
 		return false
 	}
@@ -398,23 +348,29 @@ func wantedEntry(base string) bool {
 }
 
 // unpackArchive safely unpacks easytier-core, easytier-cli, and required libraries
-// into dir using fsutil.WriteFileAtomic while rejecting symlinks and path traversal.
-func unpackArchive(data []byte, dir, targetOS string) error {
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+// into an unpublished directory, recording both executable hashes as they are written.
+func unpackArchive(ctx context.Context, data io.ReaderAt, size int64, dir string, m *installManifest) error {
+	zr, err := zip.NewReader(data, size)
 	if err != nil {
 		return err
 	}
-	wantCore := binaryName("easytier-core", targetOS)
-	wantCLI := binaryName("easytier-cli", targetOS)
-	hasCore := false
-	hasCLI := false
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	wantCore := binaryName("easytier-core", m.GOOS)
+	wantCLI := binaryName("easytier-cli", m.GOOS)
 
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || f.Mode()&os.ModeSymlink != 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if f.FileInfo().IsDir() {
 			continue
 		}
-		cleanSlash := path.Clean(strings.ReplaceAll(f.Name, `\`, "/"))
-		if strings.HasPrefix(cleanSlash, "../") || cleanSlash == ".." {
+		cleanSlash := strings.ReplaceAll(f.Name, `\`, "/")
+		if !f.Mode().IsRegular() || path.IsAbs(cleanSlash) || strings.Contains("/"+cleanSlash+"/", "/../") || strings.Contains(cleanSlash, ":") {
 			return fmt.Errorf("etcores: unsafe archive path %q", f.Name)
 		}
 		base := path.Base(cleanSlash)
@@ -425,66 +381,86 @@ func unpackArchive(data []byte, dir, targetOS string) error {
 		if err != nil {
 			return err
 		}
-		body, readErr := io.ReadAll(io.LimitReader(rc, MaxAssetBytes+1))
+		digest, readErr := extractFile(ctx, root, base, rc)
 		_ = rc.Close()
 		if readErr != nil {
 			return readErr
 		}
-		if len(body) > MaxAssetBytes {
-			return errors.New("etcores: archive entry exceeds size limit")
-		}
-		if err := fsutil.WriteFileAtomic(filepath.Join(dir, base), body, 0o700); err != nil {
-			return err
-		}
 		if base == wantCore {
-			hasCore = true
+			m.CoreSHA256 = digest
 		}
 		if base == wantCLI {
-			hasCLI = true
+			m.CLISHA256 = digest
 		}
 	}
-	if !hasCore || !hasCLI {
+	if m.CoreSHA256 == "" || m.CLISHA256 == "" {
 		return ErrMissingBinaries
 	}
 	return nil
 }
 
-// downloadArchive fetches url up to MaxAssetBytes, reporting optional byte progress.
-func downloadArchive(ctx context.Context, client *http.Client, url string, expectedSize int64, onProgress func(Progress)) ([]byte, error) {
+// extractFile rejects duplicate entries and reports write, sync and close failures.
+func extractFile(ctx context.Context, root *os.Root, name string, r io.Reader) (string, error) {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0700)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(contextReader{ctx, r}, MaxAssetBytes+1))
+	if err == nil && (n == 0 || n > MaxAssetBytes) {
+		err = errors.New("etcores: invalid archive entry size")
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return hex.EncodeToString(h.Sum(nil)), err
+}
+
+// downloadArchive streams the bounded response into dst and checks the archive digest.
+func downloadArchive(ctx context.Context, client *http.Client, a Asset, dst io.Writer, onProgress func(Progress)) (int64, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Minute}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.URL, nil)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("etcores: download returned HTTP %s", resp.Status)
+		return 0, fmt.Errorf("etcores: download returned HTTP %s", resp.Status)
 	}
 	total := resp.ContentLength
 	if total <= 0 {
-		total = expectedSize
+		total = a.Size
 	}
 
-	var buf bytes.Buffer
-	if total > 0 && total <= MaxAssetBytes {
-		buf.Grow(int(total))
+	if total > MaxAssetBytes {
+		return 0, errors.New("etcores: downloaded archive exceeds maximum size")
 	}
+	h := sha256.New()
+	out := io.MultiWriter(dst, h)
 	tmp := make([]byte, 32*1024)
 	var downloaded int64
 	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		n, rerr := resp.Body.Read(tmp)
 		if n > 0 {
 			downloaded += int64(n)
 			if downloaded > MaxAssetBytes {
-				return nil, errors.New("etcores: downloaded archive exceeds maximum size")
+				return 0, errors.New("etcores: downloaded archive exceeds maximum size")
 			}
-			buf.Write(tmp[:n])
+			if _, err := out.Write(tmp[:n]); err != nil {
+				return 0, err
+			}
 			if onProgress != nil {
 				onProgress(Progress{Downloaded: downloaded, Total: total})
 			}
@@ -493,10 +469,16 @@ func downloadArchive(ctx context.Context, client *http.Client, url string, expec
 			break
 		}
 		if rerr != nil {
-			return nil, rerr
+			return 0, rerr
 		}
 	}
-	return buf.Bytes(), nil
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if (a.Size > 0 && downloaded != a.Size) || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), a.SHA256) {
+		return 0, ErrChecksumMismatch
+	}
+	return downloaded, nil
 }
 
 // isRegularNoSymlink reports whether p exists as a non-symlink regular file.

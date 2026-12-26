@@ -23,6 +23,6 @@
 | Component | Version | Source of Truth |
 |---|---|---|
 | Go | 1.27.5 | `go.mod` |
-| MyGo-Helper | v0.1.0 | `go.mod` |
+| MyGo-Helper | v0.1.2 | `go.mod` |
 | `golang.org/x/sys` | v0.51.0 | `go.mod` |
 | EasyTier (on-demand desktop archive pin) | v2.7.2 | `etcores/etcores.go` (`PinnedTag`) |

@@ -11,6 +11,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// setupIPv6 selects a link and optionally subscribes to its mDNS group.
+func setupIPv6(fd uintptr, group [16]byte, index int, join bool) error {
+	if err := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_MULTICAST_HOPS, mdnsMulticastTTL); err != nil {
+		return err
+	}
+	if err := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_MULTICAST_IF, index); err != nil {
+		return err
+	}
+	if join {
+		return unix.SetsockoptIPv6Mreq(int(fd), unix.IPPROTO_IPV6, unix.IPV6_JOIN_GROUP, &unix.IPv6Mreq{Multiaddr: group, Interface: uint32(index)})
+	}
+	return nil
+}
+
 // reuseControl configures SO_REUSEADDR and SO_REUSEPORT before bind so multiple
 // MyGo apps and OS mDNS daemons (mDNSResponder, avahi) coexist on UDP :5353.
 func reuseControl(_, _ string, c syscall.RawConn) error {

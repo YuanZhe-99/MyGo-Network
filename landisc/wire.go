@@ -40,6 +40,8 @@ const (
 
 	// TypeA is DNS RR type A (IPv4 address).
 	TypeA uint16 = 1
+	// TypeAAAA identifies native IPv6 address records.
+	TypeAAAA uint16 = 28
 	// TypePTR is DNS RR type PTR (domain name pointer).
 	TypePTR uint16 = 12
 	// TypeTXT is DNS RR type TXT (character-string metadata).
@@ -93,6 +95,7 @@ type ResourceRecord struct {
 	Port       uint16   // Populated for SRV records.
 	TXT        []string // Populated for TXT records.
 	IPv4       net.IP   // Populated for A records.
+	IPv6       net.IP   // Populated for AAAA records.
 	RawRData   []byte   // Raw RDATA for unrecognized record types.
 	CacheFlush bool
 }
@@ -435,8 +438,8 @@ func EncodeResponse(id uint16, answers, additionals []ResourceRecord) ([]byte, e
 	return buf, nil
 }
 
-// BuildAnnouncementRecords builds the PTR, SRV, TXT, and A records for ad over ips with ttl.
-// When ttl == 0 (goodbye packet), A records are omitted and PTR/SRV/TXT carry TTL=0.
+// BuildAnnouncementRecords builds PTR, SRV, TXT and distinct A/AAAA records.
+// Pass nil addresses for an instance-only goodbye.
 func BuildAnnouncementRecords(ad Advertisement, ips []net.IP, ttl uint32) ([]ResourceRecord, error) {
 	if ad.NodeID.IsZero() || (ttl > 0 && ad.Port == 0) {
 		return nil, ErrInvalidAdvertisement
@@ -475,23 +478,21 @@ func BuildAnnouncementRecords(ad Advertisement, ips []net.IP, ttl uint32) ([]Res
 			CacheFlush: true,
 		},
 	)
-	if ttl > 0 {
-		for _, ip := range ips {
-			v4 := ip.To4()
-			if v4 == nil {
-				continue
-			}
-			cp := make(net.IP, 4)
-			copy(cp, v4)
-			recs = append(recs, ResourceRecord{
-				Name:       target,
-				Type:       TypeA,
-				Class:      ClassCacheFlush,
-				TTL:        ttl,
-				IPv4:       cp,
-				CacheFlush: true,
-			})
+	seen := make(map[string]bool)
+	for _, ip := range ips {
+		if seen[ip.String()] || !validLANIP(ip, true) {
+			continue
 		}
+		seen[ip.String()] = true
+		rr := ResourceRecord{Name: target, Class: ClassCacheFlush, TTL: ttl, CacheFlush: true}
+		if v4 := ip.To4(); v4 != nil {
+			rr.Type = TypeA
+			rr.IPv4 = append(net.IP(nil), v4...)
+		} else {
+			rr.Type = TypeAAAA
+			rr.IPv6 = append(net.IP(nil), ip...)
+		}
+		recs = append(recs, rr)
 	}
 	return recs, nil
 }
@@ -601,6 +602,11 @@ func appendResourceRecord(dst []byte, rr ResourceRecord) ([]byte, error) {
 				rdata = append(rdata, s...)
 			}
 		}
+	case TypeAAAA:
+		if rr.IPv6.To16() == nil || rr.IPv6.To4() != nil {
+			return nil, fmt.Errorf("%w: invalid AAAA", ErrInvalidAdvertisement)
+		}
+		rdata = rr.IPv6
 	case TypeA:
 		v4 := rr.IPv4.To4()
 		if v4 == nil {
@@ -691,6 +697,11 @@ func decodeResourceRecord(pkt []byte, off int) (ResourceRecord, int, error) {
 				}
 				pos += segLen
 			}
+		case TypeAAAA:
+			if rdLen != 16 || net.IP(pkt[rdataStart:rdataEnd]).To4() != nil {
+				return ResourceRecord{}, 0, fmt.Errorf("%w: invalid AAAA", ErrMalformedPacket)
+			}
+			rr.IPv6 = append(net.IP(nil), pkt[rdataStart:rdataEnd]...)
 		case TypeA:
 			if rdLen != 4 {
 				return ResourceRecord{}, 0, fmt.Errorf("%w: invalid A record length %d", ErrMalformedPacket, rdLen)

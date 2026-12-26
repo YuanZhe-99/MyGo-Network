@@ -35,7 +35,7 @@ func InitIdentityAndParseInput(userInput string) error {
 	if err != nil {
 		return err
 	}
-	// UI display: "e4a9 1c08 7b3d 2f10"; wire/storage key: "e4a91c087b3d2f10"
+	// Format groups digits for display. Hex returns the compact identifier for storage and transport.
 	fmt.Println("This device NodeID:", selfID.Format(), "hex:", selfID.Hex())
 
 	target, err := nodeid.ParseTarget(userInput)
@@ -56,14 +56,14 @@ func InitIdentityAndParseInput(userInput string) error {
 
 ### 2.2 Android `MyGoIdentityProvider` (`Earliest-Timestamp Wins` without changing APK signing keys)
 
-On Android 8.0+, `Settings.Secure.ANDROID_ID` is scoped per APK signing certificate. To guarantee that all supported MyGo apps and `Easytier MyGo` compute the **exact same `4x4` `NodeID` on the same phone** without changing existing APK signing keys — regardless of installation order and even if `Easytier MyGo` is installed months later — every MyGo Android app embeds the `androidbridge/android/*.kt` reference templates in its own Android native plugin:
+Android 8.0+ scopes `Settings.Secure.ANDROID_ID` to the signing key. Different signers can converge on one `4x4` `NodeID` while a trusted provider carrying the earlier record remains reachable. Separate offline installations can initially disagree. Removing all records loses the previous consensus. Each Android host embeds the `androidbridge/android/*.kt` templates.
 
-1. **Manifest provider & dual sibling discovery**: Each app exports `MyGoIdentityProvider` at authority `${applicationId}.mygo.netid` with `<intent-filter><action android:name="com.yuanzhe.mygo.action.IDENTITY_PROVIDER" /></intent-filter>` and matching `<queries>` entries. At runtime, `MyGoIdentityConsensus` combines `PackageManager.queryIntentContentProviders(Intent(ACTION_IDENTITY_PROVIDER))` with a `PackageManager.getInstalledPackages(GET_PROVIDERS)` fallback scanning visible exported providers whose authority ends with `.mygo.netid` so sibling discovery remains reliable on OEM Android ROMs that do not index `<intent-filter>` on `<provider>`.
-2. **Pre-populated multi-certificate SHA-256 verification**: `MyGoCertAllowlist` ships pre-populated with official release APK active signing certificate SHA-256 fingerprints (`DEFAULT_OFFICIAL_SHA256`, mirroring Go's `DefaultOfficialCertFingerprints()` and `NewOfficialCertAllowlist()`). Both `MyGoIdentityProvider.call("get_node_id")` and `MyGoIdentityConsensus.resolve` inspect `PackageManager.GET_SIGNING_CERTIFICATES` (`apkContentsSigners`), requiring every active signer on the peer APK to match the allowlist (rejecting any third-party APK; debug/same-signer builds additionally accept same-signer peers).
+1. **Discovery**. Export `MyGoIdentityProvider` at `${applicationId}.mygo.netid` with the `com.yuanzhe.mygo.action.IDENTITY_PROVIDER` action and matching `<queries>`. Only enumerate visible providers if a direct lookup confirms the local enabled, exported provider is missing from a successful action query.
+2. **Trust**. `MyGoCertAllowlist` checks all current `apkContentsSigners` against registered fingerprints. Only debuggable hosts additionally allow an identical active signer set. Verify every other package sharing the calling UID. The bridge compares UID, installation and update times, and active signers before binding and at connection. A dead binding invalidates the installation hint.
 3. **Bidirectional `Earliest-Timestamp Wins` consensus & backup-clone invalidation**:
-   - On startup, `androidbridge.ResolveIdentity` and `MyGoIdentityConsensus` read `<filesDir>/mygo_node_id.json` (`{node_id, self_android_id, created_at_ms}`). If `self_android_id` does not match the current device's `ANDROID_ID` (for example after restoring a cloud backup onto a new phone), the stale file is discarded immediately; also exclude `mygo_node_id.json` from Android Auto Backup (`android:fullBackupContent` / `dataExtractionRules`).
+   - Give `<filesDir>/mygo_node_id.json` a single owner. With `MyGoIdentityConsensus`, pass an empty state directory to `RegisterNativeProvider`. Go-only hosts can use `androidbridge.ResolveIdentity` with their own directory. It serializes the read, comparison and atomic write within the process. Both implementations check `self_android_id` against the current device's `ANDROID_ID` before accepting a restored record. Exclude the file from Android Auto Backup (`android:fullBackupContent` / `dataExtractionRules`).
    - When querying a sibling provider (`ContentProvider.call("get_node_id", null, extras)`), the caller attaches its current valid local record (`caller_node_id`, `caller_created_at_ms`) in `extras`. The receiving `MyGoIdentityProvider` reads (or derives and persists) its own local record, ignores any remote timestamp beyond `now + 5min` (`IdentityMaxFutureSkew`), adopts and atomically persists the earlier record bound to **its own** `self_android_id` if the caller is earlier, notifies the optional `MyGoIdentityConsensus.onConverged` listener when its local `NodeID` changes, and returns the winning `(node_id, created_at_ms)` in the reply `Bundle`.
-   - If no sibling app has initialized an ID yet, the first installed MyGo app derives `HMAC-SHA256("mygo/node-id/v1", "android\x00" + lower(self_android_id))[:8]`, records `created_at_ms`, and becomes the seed that later sibling installs inherit automatically.
+   - If no sibling app has initialized an ID yet, the first installed MyGo app derives `HMAC-SHA256("mygo/node-id/v1", "android\x00" + lower(self_android_id))[:8]`, records `created_at_ms`, and becomes the seed that reachable, trusted siblings can inherit.
    - Register the provider hook during Android startup via `nodeid.RegisterAndroidProvider(...)` before calling `nodeid.LocalNodeID()`. `MyGoIdentityConsensus.resolve(context, force = false)` caches the converged record in memory with a 10-minute cooldown (`MIN_RECONCILE_INTERVAL_MS`) so Binder transactions and Activity lifecycle changes do not re-query `PackageManager` or `ContentResolver` repeatedly.
 
 ### 2.3 Legacy 9-digit host ID compatibility and in-place record promotion
@@ -71,7 +71,7 @@ On Android 8.0+, `Settings.Secure.ANDROID_ID` is scoped per APK signing certific
 Applications migrating from a legacy 9-digit decimal host ID (`nodeid.KindLegacyKyokaiID`) to the unified `4x4` `NodeID` preserve backward compatibility with older controllers without requiring users to re-enter saved credentials:
 
 1. **Settings-only legacy ID**: The main window, connection input placeholder, and device history cards display **only** the `4x4` `NodeID`. The `Ed25519`-derived 9-digit ID (`482 916 735`) moves exclusively to **Settings › Compatibility › Legacy ID** (read-only) and is published in `ServiceRegistration.Meta["kyokai_legacy_id"]` so older controllers can still resolve upgraded hosts via `bridge.ResolveQuery{MetaKey: "kyokai_legacy_id", MetaValue: "482916735"}`.
-2. **Smart legacy host broadcast (`KeepLegacyHostBroadcast`)**: Controller-only builds (such as mobile controllers) and desktop hosts with remote access disabled set `KeepLegacyHostBroadcast: false`, suspending standalone EasyTier immediately whenever `Easytier-MyGo` shares the network. Desktop hosts with remote access enabled default `KeepLegacyHostBroadcast: true` so their lightweight host listener continues advertising the legacy mesh hostname to unupgraded controllers while routing outbound sessions through the App Network Assistant; once all authorized trusted devices have connected over the new protocol, Settings offers a one-click option to disable legacy broadcast.
+2. **Legacy host broadcast**. Enable `KeepLegacyHostBroadcast` only while older controllers need the standalone advertisement. A matching assistant network then keeps `RunStandalone` with `LegacyBroadcastActive`. Disable it once every controller can use the new discovery path.
 3. **In-place controller promotion**: Handshake messages carry the 8-byte `mygo_node_id` under the host's dual `Ed25519 + ML-DSA-65` signature. When an upgraded controller connects to (or discovers) a saved 9-digit host and verifies its signed `mygo_node_id`, it atomically promotes the primary key of saved host credentials, known-host fingerprints, aliases, and display profiles from the 9-digit ID to the `16-hex` `NodeID` (retaining `legacy_id` internally for deduplication).
 
 ## 3. Connecting to EasyTier MyGo "App Network Assistant" (`mygo-netbridge/v1`)
@@ -80,12 +80,12 @@ When **EasyTier MyGo** runs with **App Network Assistant** enabled, supported ap
 
 - **Desktop (`bridge.sock`)**: `bridge.NewDefaultClient()` dials `bridge.DefaultSocketPaths()` (`SystemSocketPath()` when the privileged helper is active, falling back to `UserSocketPath()`). `bridge.sock` is physically separate from `Easytier-MyGo`'s administrative `ctl.sock`: it authenticates the active desktop user via `MyGo-Helper/localipc`, never exposes `network_secret` or `tailscaled.state`, and works identically across **No privileges** (`DataplaneUserspaceSOCKS5`), **Follow GUI**, and **Background service** (`DataplaneTUN` or `DataplaneUserspaceSOCKS5`).
 - **Android (`BridgeService` + `Os.socketpair`, dual-dataplane)**: On Android, register the Binder `Os.socketpair(AF_UNIX, SOCK_STREAM)` dialer with `bridge.RegisterPlatformDialer`. Binding `com.yuanzhe.easytiermygo.BridgeService` with `BIND_AUTO_CREATE` wakes `Easytier-MyGo` headlessly (`HostImpl.startHeadless`), validates all active signers on the caller APK against the official MyGo SHA-256 allowlist, exempts the hub from Android 12+ cached-app freezing while bound, and supports **both** Android dataplanes with zero `127.0.0.1` ports:
-  - **Mode A (`DataplaneAndroidVPN`)**: `MyGoVpnService` owns `tun0` (routing official sibling packages by default and reporting `Status.CallerRouted = true`). Outbound sockets can dial virtual IPs directly through the kernel or via `OpenSOCKS5`.
-  - **Mode B (`DataplaneAndroidUserspace`, Clash / third-party VPN coexistence)**: When Clash, Sing-box, or another VPN holds Android's single `VpnService` slot (`onRevoke`), or when the user enables **No-system-VPN coexistence mode** in `Easytier-MyGo`, `Easytier-MyGo` keeps `libeasytier_ffi.so`, `tsnet`, and `netmux` alive on an in-memory gVisor `UserspaceStack`. Outbound TCP (`CONNECT`) and UDP (`UDP ASSOCIATE` with in-band length-prefixed RFC 1928 frames) tunnel through `client.OpenSOCKS5`, while inbound virtual connections to ports registered via `RegisterServiceSession` arrive over `client.ListenInbound`.
-- **Role-aware lifecycle manager (`bridge.Manager`) & zero-polling power saving**: Instead of polling `Status`/`Peers` or holding 24/7 wake leases, attach `bridge.NewManager` with one of two role-aware `BackgroundPolicy` modes:
-  - **`bridge.BackgroundSuspend`** *(default for client-role apps)*: Runs a single `OpWatch` stream only while foregrounded or holding an active activity lease (`AcquireActivity`). After `IdleGrace` (`15s`) in the background with zero active leases, automatically closes `OpWatch`, `ServiceRegistration`, and `ListenInbound`, notifies `Arbitrate(nil)`, and calls `OnIdleSuspend` (on Android, `androidbridge.IdleSuspendHook()` / `MyGoBridgeClient.close()` -> `unbindService`) so `Easytier-MyGo` enters zero-power `StateStandby` and Android's Cached-App Freezer freezes the idle app at 0% CPU.
-  - **`bridge.BackgroundPassiveInbound`** *(for server-role apps accepting unsolicited background inbound connections)*: After `IdleGrace` (`15s`) in the background with zero active leases, **closes `OpWatch`** (stopping hub peer/detail snapshots while UI is hidden) and holds **no idle hub `AcquireLease`**, while keeping `ServiceRegistration` (and `ListenInbound` only when `Dataplane` requires userspace forwarding, such as `DataplaneAndroidUserspace`) open on zero-timer `epoll_wait`.
-  - **Strict on-demand activity leases (`AcquireActivity`)**: Acquire a reference-counted activity lease solely during active sessions or transfers; `bridge.Manager` holds `Client.AcquireLease` strictly while `activeRefs > 0` and releases it immediately at `0`.
+  - **Mode A (`DataplaneAndroidVPN`)**. Check `CallerRouted` before using the kernel route. Excluded callers need a proxy.
+  - **Mode B (`DataplaneAndroidUserspace`)**. Use SOCKS5 for overlay TCP and UDP when another VPN owns the system slot or the user selects coexistence mode. Negotiate virtual TCP inbound separately.
+- **Lifecycle (`bridge.Manager`)**. Set `InitialForeground` from actual visibility and forward transitions to `SetForeground`. A hidden client starts suspended. A hidden passive server with a service starts without a topology watch. `EnsureAwake` requests a fresh active view for a bounded interaction. Hold `AcquireActivity` across longer sessions and call its release function on completion.
+  - **`BackgroundSuspend`**. The last release drops the wake lease immediately. Once hidden and inactive for `IdleGrace` (default 15 seconds), the manager closes its watch, registrations and waiters before `OnIdleSuspend`. Use `OnWake` to resume suspended work.
+  - **`BackgroundPassiveInbound`**. After the same grace period, keep the service registered and drop the topology watch and peers. `watch.capabilities` provides routing changes without peer scans. Removing the service with `SetService(nil)` allows full suspension. Passive mode holds no idle lease.
+  - **Inbound ownership**. A TCP waiter needs a confirmed TCP service registration, `OnInbound` and `SupportsInboundTCP` (forwarding required and `listen.accept.tcp` advertised). `ListenFilter` may restrict it further. In `ManagerSnapshot`, `InboundListening` means an accept is pending. `InboundConfirmed` requires a successful stream. The receiver owns and closes every stream delivered to `OnInbound`, including after shutdown.
 - **Dynamic OS-allocated ports & unified 3-channel discovery (`endpoints.ListenDynamicTCP`, `landisc`, `peerdisc`)**: Avoid hardcoded sibling app TCP or UDP port tables by binding via `endpoints.ListenDynamicTCP(host, preferredPort)` (falling back automatically to an OS-allocated ephemeral port when `preferredPort` is `0` or occupied) and enabling Channel 3 LAN mDNS (`peerdisc.Config{EnableLAN: true}` backed by `landisc` over shared `SO_REUSEADDR`/`SO_REUSEPORT` `224.0.0.251:5353`, `_mygo._tcp.local.`). Publish the actual dynamic port in `bridge.ServiceRegistration`, compact 32-byte Channel 2 hostnames via `peerdisc.FormatMeshHostname(service, nodeIDHex, actualPort)` (`<svc>-<16hex>-<4hexport>`), and Channel 3 LAN mDNS via `Engine.SetLocalAdvertisement(actualPort, displayName, platform, meta)` (which opens `:5353` passively only while active and tears it down with a `TTL=0` goodbye on `Engine.SetSuspended(true)`). `peerdisc.Engine` then merges Channel 1 (`ChannelBridge`), Channel 2 (`ChannelStandalone`), and Channel 3 (`ChannelLAN`, `NetworkID: "lan"`, `NetworkName: "LAN"`) in O(N) `BuildSnapshot`, while `Refresh` and `ResolveNodeID` execute bounded `<450ms` ephemeral-port `landisc.Query` sweeps in parallel with Channel 1/2 resolution so same-Wi-Fi `4x4` `NodeID`s resolve to `<lan_ip>:<dynamic_port>` even with zero `EasyTier MyGo` and zero built-in EasyTier.
 
 ```go
@@ -93,93 +93,31 @@ package netsetup
 
 import (
 	"context"
-	"io"
 	"net"
 
 	"github.com/YuanZhe-99/MyGo-Network/bridge"
-	"github.com/YuanZhe-99/MyGo-Network/nodeid"
 )
 
-func ConnectAssistant(ctx context.Context) error {
-	client := bridge.NewDefaultClient()
-
-	st, err := client.Status(ctx)
-	if err != nil {
-		// Assistant not installed or disabled: continue seamlessly in standalone/direct mode.
-		return nil
-	}
-
-	// Register this app's local service so verified MyGo peers discover it over TCP 25880
-	// and Android userspace mode forwards inbound virtual streams to ListenInbound.
-	reg := bridge.ServiceRegistration{
-		AppID:   "com.example.mygoapp",
-		AppName: "MyGo Companion",
-		Service: "companion-rpc",
-		Port:    41820,
-		Protos:  []string{"tcp"},
-		Meta:    map[string]string{"version": "2"},
-	}
-	svcSession, err := client.RegisterServiceSession(ctx, reg)
-	if err != nil {
-		return err
-	}
-	defer svcSession.Close()
-
-	// Acquire a keep-awake lease only while background inbound readiness is required.
-	leaseSession, err := client.AcquireLease(ctx, bridge.LeaseRequest{
-		AppID:   "com.example.mygoapp",
-		AppName: "MyGo Companion",
-		Reason:  "background-inbound-standby",
+// Pass the bound listener's actual port and the current UI visibility.
+func ConnectAssistant(ctx context.Context, reg bridge.ServiceRegistration, visible bool, serve func(net.Conn)) *bridge.Manager {
+	mgr := bridge.NewManager(bridge.ManagerConfig{
+		Service:           &reg,
+		InitialForeground: visible,
+		BackgroundPolicy:  bridge.BackgroundPassiveInbound,
+		OnInbound: func(c net.Conn) {
+			defer c.Close()
+			serve(c) // Authenticate the peer before handling requests.
+		},
 	})
-	if err != nil {
-		return err
-	}
-	defer leaseSession.Close()
-
-	// In Android non-VPN userspace mode (Clash coexistence), accept inbound virtual TCP streams:
-	if st.Dataplane == bridge.DataplaneAndroidUserspace {
-		ln := client.ListenInbound(ctx, bridge.ListenRequest{
-			AppID:   reg.AppID,
-			Service: reg.Service,
-			Port:    reg.Port,
-			Proto:   "tcp",
-		})
-		go func() {
-			defer ln.Close()
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go handleInboundPeer(conn)
-			}
-		}()
-	}
-
-	// Resolve a target NodeID across all connected EasyTier and Tailscale networks
-	// (Refresh: true triggers an immediate bounded hub sweep if not yet cached):
-	targetID, err := nodeid.Parse("e4a9 1c08 7b3d 2f10")
-	if err != nil {
-		return err
-	}
-	peers, err := client.Resolve(ctx, bridge.ResolveQuery{
-		NodeID:  targetID,
-		Service: "companion-rpc",
-		Refresh: true,
-	})
-	if err == nil && len(peers) > 0 {
-		_ = peers[0].ScopedDomain // e.g. "desktop.office.mygo.internal"
-	}
-
-	// Subscribe to coalesced status & peer updates:
-	return client.Watch(ctx, func(ev bridge.WatchEvent) {
-		_ = ev.Status
-	})
+	mgr.Start(ctx)
+	return mgr
 }
 
-func handleInboundPeer(c net.Conn) {
-	defer c.Close()
-	_, _ = io.Copy(io.Discard, c)
+// Run from the session owner for the duration of an active transfer.
+func Transfer(mgr *bridge.Manager, send func() error) error {
+	release := mgr.AcquireActivity("transfer")
+	defer release()
+	return send()
 }
 ```
 
@@ -187,7 +125,7 @@ func handleInboundPeer(c net.Conn) {
 
 Peer-to-peer MyGo apps allow users to configure built-in `no_tun` EasyTier networks so they work out of the box without installing `Easytier-MyGo`. When `Easytier-MyGo` **is** running on the same device and connected to the same EasyTier network, running two P2P instances for the same mesh wastes memory, battery, and NAT sockets.
 
-- **Zero-secret network matching**: `Easytier-MyGo` publishes `netkey.EasyTierKey(name, secret).PublicID()` in `bridge.NetworkStatus.PublicNetID`. `arbitrator.Arbitrator` computes the same non-reversible `PublicID()` locally from the app's own config and returns `arbitrator.DelegatedToHub` when matched, or `arbitrator.RunStandalone` after a 3-second disconnect debounce (`arbitrator.DefaultDisconnectDebounce`) when the assistant stops.
+- **Network matching**. Match `netkey.EasyTierKey(name, secret).PublicID()` against connected `NetworkStatus.PublicNetID` values. `HubMatched` alone cannot authorize delegation. Loss of required inbound support on a connected match selects `RunStandalone` immediately. Loss of the match after delegation uses `DefaultDisconnectDebounce` (3 seconds).
 - **On-demand shared core cache (`etcores`)**: Call `etcores.EnsureInstalled` **only** when at least one network evaluates to `RunStandalone` on desktop (and never in client-only apps). `etcores` checks `etcores.SharedDir()` first, downloads the pinned `v2.7.2` release archive from GitHub Releases only if missing, verifies the exact SHA-256 digest, and writes `easytier-core` and `easytier-cli` atomically via `MyGo-Helper/fsutil` so all desktop MyGo apps share a single verified binary set.
 
 ```go
@@ -213,7 +151,7 @@ func ReconcileStandaloneMesh(
 	needStandaloneCore := false
 	for _, ev := range evals {
 		if ev.Decision == arbitrator.DelegatedToHub {
-			// Stop local no_tun EasyTier instance for ev.NetworkID (unless ev.LegacyBroadcastActive is true)
+			// Stop the local instance for ev.NetworkID.
 			continue
 		}
 		needStandaloneCore = true
@@ -242,7 +180,7 @@ func ReconcileStandaloneMesh(
 All MyGo apps (both P2P and client-only) route peer connections through `netaddr`, `endpoints`, and `dialer`:
 
 1. **Sanitizing local and remote addresses (`netaddr`)**:
-   - `netaddr.DetectLocalEndpoints` + `netaddr.MergeBridgeStatus` enumerates valid LAN, `.local` mDNS, standalone mesh, and App Network Assistant addresses (automatically probing `bridge.Status` and EasyTier MyGo unified DNS `100.100.100.53:53` / `127.0.0.153:53` / `hubStatus.DNSAddr` when needed) while automatically stripping proxy TUNs (Clash, Mihomo, Sing-box, Surge, Hiddify, V2Ray, Xray, Karing, FlClash), mobile cellular carrier CGNAT interfaces (`rmnet`, `ccmni`, `pdp_ip`, `clat`, `wwan`), `198.18.0.0/15` Fake-IPs, link-local addresses (`169.254.0.0/16`, `fe80::/10`), Docker/WSL/Hyper-V/VM/Waydroid/pseudo adapters, EasyTier MyGo Fusion/DNS sentinel addresses (`100.100.100.1`, `100.100.100.2`, `100.100.100.53`, `100.100.100.100`, `100.100.100.101`, `fd4d:7947:6f00::/48`, `169.254.53.53`, `127.0.0.153`), and bare overlay DNS zones (`et.net`, `ts.net`, `<tailnet>.ts.net`, `mygo.internal`).
+   - Use `netaddr.DetectLocalEndpoints` with the latest assistant status or nil for passive projection. This excludes proxy, cellular, virtual bridge, Fake-IP and internal service addresses. On link changes call `InvalidateLocalCache`. Only explicit diagnostics may use `ProbeLocalEndpoints`, which can open the assistant when status is nil, invoke system resolution and run CLI probes. Do not invoke it while suspended or when the assistant is disabled.
    - `netaddr.FilterRemoteEndpoints` sanitizes peer-advertised addresses and **never** accepts `127.0.0.1` / `::1` unless the peer was cryptographically verified as the exact same host (`AllowLoopback: true`), preventing userspace `no_tun` loopback-source rewriting traps.
    - On Android 11+ (`targetSdk 36`), pass `ConnectivityManager` snapshots via `netaddr.RegisterInterfaceProvider` + `androidbridge.ToInterfaceSnapshots` so interface discovery never fails on restricted `NETLINK_ROUTE` sockets.
 2. **Three-tier ranking and parallel grace-window probing (`endpoints`)**:
@@ -251,8 +189,8 @@ All MyGo apps (both P2P and client-only) route peer connections through `netaddr
    - **Tier 3 (`endpoints.TierAuto`)**: Overlay virtual IPs and `<host>.<net>.mygo.internal` scoped domains from `bridge.Resolve`, standalone EasyTier IPs, external Tailscale/EasyTier MagicDNS names (`*.ts.net`, `*.et.net`), and verified LAN / `.local` endpoints.
    - `endpoints.ProbeParallel` probes candidates concurrently, giving higher-priority tiers a `1500 ms` cross-tier grace window and earlier candidates within the same tier a `150 ms` intra-tier grace window.
 3. **Fake-IP-safe and SOCKS5-transparent dialing (`dialer`)**:
-   - If system DNS returns a `198.18.0.0/15` Fake-IP for a hostname, `dialer.Dialer` blocks the poisoned address (`dialer.ErrFakeIPBlocked`) instead of connecting to a local proxy interceptor that would trigger false TLS certificate mismatch errors, and retries direct UDP/TCP DNS queries against `bridge.Status.DNSAddr`, `100.100.100.100:53` (`*.ts.net`), or `100.100.100.101:53` (`*.et.net`).
-   - When the App Network Assistant is in a userspace dataplane (`DataplaneUserspaceSOCKS5` or `DataplaneAndroidUserspace`, or when `!st.CallerRouted` under Android per-app VPN exclusions), `dialer.Dialer` routes both TCP (`DialContext`) and UDP (`DialUDP`, for QUIC/KCP media and remote desktop streams) transparently through `client.OpenSOCKS5`.
+   - Pass user-entered and discovered hostnames intact to `DialContext` or `DialUDP`. Avoid system pre-resolution, including `net.ResolveUDPAddr`. Direct overlay lookups use `HubDNSAddr` (or `Status.DNSAddr` from bridge discovery). Without it, `*.ts.net` uses `TailscaleDNSAddr`, `*.et.net` uses `EasyTierDNSAddr` and `*.mygo.internal` fails. A missing, failed or unusable dedicated lookup never falls back to system DNS. Only ordinary direct names use `SystemLookupIP`.
+   - With an opener, `ForceProxy` takes priority over `ShouldProxy`, which replaces the default overlay suffix and CGNAT matching rule. An explicit opener with either policy bypasses bridge discovery, so supply DNS for direct routes explicitly. Use `ForceProxy` on a required proxy path to get `ErrNoProxy` if no opener is available. SOCKS5 resolves names remotely for TCP and UDP. Pass the `net.Addr` returned by `DialUDP` unchanged to `WriteTo`. The example assumes a single unambiguous network. For multiple networks apply `ProxyScope` per candidate before dialing.
 
 ```go
 package netsetup
@@ -274,11 +212,7 @@ func DialBestPeerEndpoint(
 	manualAddrs []string,
 	remoteAddrs []netaddr.Endpoint,
 ) (endpoints.Candidate, error) {
-	// Configure an overlay-aware dialer that automatically uses bridge.proxy.socks5
-	// whenever the assistant runs in No-privileges or Android non-VPN userspace mode.
-	useBridgeProxy := st != nil && (st.Dataplane == bridge.DataplaneUserspaceSOCKS5 ||
-		st.Dataplane == bridge.DataplaneAndroidUserspace ||
-		(st.Dataplane == bridge.DataplaneAndroidVPN && !st.CallerRouted))
+	useBridgeProxy := st != nil && dialer.RequiresProxy(*st)
 
 	var hubDNS string
 	if st != nil {
@@ -326,3 +260,25 @@ To keep networking predictable across every MyGo application, expose four consis
 | **Built-in EasyTier Mesh** *(P2P apps only)* | List of app-configured `no_tun` EasyTier networks showing `Delegated to EasyTier MyGo (no duplicate mesh)` whenever `arbitrator` returns `DelegatedToHub`. Omit this section in client-only apps. |
 | **Reachable & Published Endpoints** | Read-only chips of proxy-clean local LAN / `.local` / `.ts.net` / `.et.net` / `.mygo.internal` endpoints from `netaddr`, plus an optional **Published address (Tier 2)** input for WAN/DDNS port forwards. |
 | **Peer 3-Tier Routes** | Per-peer breakdown of Tier 1 (local manual override), Tier 2 (peer published), and Tier 3 (assistant / mesh / LAN auto-discovered) endpoints with live RTT and active selection indicator. |
+
+## Lifecycle and path ownership
+
+`ReadLocalEndpoints` reports enumeration errors separately. A successful empty snapshot withdraws the old set. Keep a previous observation on a transient error unless its network or listener has already been retired. A `peerdisc.Snapshot` is valid only until `ValidUntil`. Refresh the passive view on demand after expiry.
+
+Evaluate `bridge.ProxyScope` with the selected local `NetworkStatus.ID`, current status and peer paths. A nonempty scope requires `OpenSOCKS5ForNetwork` and an exact ID acknowledgment before sending the destination. Check `ScopedSOCKS5` per network. Only a successful empty scope permits legacy `OpenSOCKS5`. Reject scope errors and missing or mismatched acknowledgments without retrying unscoped or direct. Call `Dialer.InvalidateStatus` on routing changes and rebuild configurations that captured an old resolver or opener.
+
+Read `DiscoveredEndpoint.Meta` for the registration attached to a particular address and port. A single device can run several instances of one service. Keep the network, address, port and identity evidence together through authentication. For explicit diagnostics `etcores.AcquireCachedCLI` checks the local CLI digest and holds a lease until release. It skips legacy manifests without a CLI digest and never downloads a core. If the external EasyTier CLI is missing, fails or returns unusable data, diagnostics can try the verified cached copy. Each attempt has up to 550 ms within the caller’s deadline. Repeated failures are cached for 30 seconds or until network invalidation.
+
+Keep a single `orchestrator.Manager` per application identity. Feed `Apply` a complete snapshot with a strictly increasing revision. Change `Intent.Config` only for an effective configuration change. Pass the arbitrator's decision unchanged across native boundaries, including a pending disconnect debounce. Set `NetworkConfig.RequireInboundTCP` for services that cannot delegate to an outbound-only connection. `UpdatePaths` advances independent DNS and route revisions without restarting an instance.
+
+Use `ListenStoredTCP` to reserve a real listener and save its port after readiness. Register it only after success. Use `ProbeParallelWithPolicy` with `Discard` when a result owns a socket. The default race admits two simultaneous attempts and up to 32 candidates. On a failed connection use `ResolveAfterFailure` once, with the failed endpoints. An application's authentication step remains mandatory after discovery. `Verified` reports service probe success. `Evidence` distinguishes hints, network proof, service probes and application authentication.
+
+Use `SplitPeerPaths` to keep each `PeerRecord.Paths` entry with its own services. Never borrow a port from another path or pair legacy arrays by position. A complete empty snapshot withdraws all peers. Revisions restart on reconnect. For `RequireInboundTCP`, a connected network with `CapabilitiesKnown` must provide `InboundTCP` in the arbitration view. When capabilities are unknown, caller routing or `SupportsInboundTCP` can also establish inbound support.
+
+For a listener accepting IPv4 loopback traffic, check that `ManagerSnapshot.RegisteredServicePort` matches its current nonzero port. Call `bridge.WithLoopbackTCP` with the original status and the listener's current port. Only an exact match in `loopback_tcp_ports` on an online network with a scoped proxy qualifies. Discard the derived view on listener or network changes. System routing, virtual accept support and the original snapshot remain unchanged.
+
+`SetEnabled(false)` starts asynchronous teardown and allows re-enabling. For terminal shutdown, call `RequestClose` from callbacks and `WaitClosed` only from an external owner. It waits for workers, notifications and the single `OnClose` invocation, including shutdown by parent cancellation.
+
+Use `Input.DisableBridge` when the assistant is disabled and `PassiveOnly` for reads. A targeted resolution probes unknown devices only with `AllowProbeSweep`. On network or service replacement invalidate the engine cache and cancel old work with `SetSuspended` on idle. A nil context cannot initiate active discovery. `AcquireInstalled` holds a cross-process lease until release. Release it after the core and CLI exit. Content generations are stored by tag and platform and removal returns `ErrInUse` while leased. Use `Engine.InvalidateOverlay` for an overlay-only change to keep independent LAN leases. Use `Engine.InvalidateCache` when the physical link changes.
+
+Export Android sources offline with `androidbridge.KotlinSources(namespace, identityOnly)`. Compare bytes against the pinned module in CI. The host owns manifest injection, package change notifications and closure of delivered descriptors. Use `identityOnly` when the host supplies the bridge service. Release builds check all active signers against the official set. An identical signer set is also accepted in debug builds.

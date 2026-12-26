@@ -23,6 +23,6 @@
 | 组件 | 版本 | 权威定义位置 |
 |---|---|---|
 | Go | 1.27.5 | `go.mod` |
-| MyGo-Helper | v0.1.0 | `go.mod` |
+| MyGo-Helper | v0.1.2 | `go.mod` |
 | `golang.org/x/sys` | v0.51.0 | `go.mod` |
 | EasyTier（桌面端按需下载固定版本） | v2.7.2 | `etcores/etcores.go`（`PinnedTag`） |

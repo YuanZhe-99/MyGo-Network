@@ -6,12 +6,14 @@
 
 | 平台 | 支持架构 | `NodeID` 指纹输入来源 | `mygo-netbridge/v1` 传输与鉴权 | 网卡地址枚举机制 | `etcores` 共享缓存路径 |
 |---|---|---|---|---|---|
-| **Windows** | x64、ARM64 | `HKLM\...\Cryptography\MachineGuid` + 系统启动卷序列号（`GetVolumeInformationW`） | `AF_UNIX` 套接字 + Win32 DACL 与 `SIO_AF_UNIX_GETPEERPID` 中等及以上完整性校验 | `net.Interfaces()` + 代理/WSL/Hyper-V 过滤 | `%LOCALAPPDATA%\MyGo\cores\<tag>\` |
-| **macOS** | Apple silicon（`arm64`）、Intel（`x64`） | `IOPlatformUUID`（`ioreg`）+ `/System/Volumes/Data` 数据卷 UUID（`diskutil`） | `AF_UNIX` 套接字 + 内核 `LOCAL_PEERCRED` UID/GID 校验 | `net.Interfaces()` + `utun`/代理/虚拟机过滤与 `scutil` `.local` 核验 | `~/Library/Application Support/MyGo/cores/<tag>/` |
-| **Linux** | x64、ARM64 | `/etc/machine-id`（回退 `/var/lib/dbus/machine-id`） | `AF_UNIX` 套接字 + 内核 `SO_PEERCRED` 与 `SO_PEERGROUPS` 校验 | `net.Interfaces()` + 代理/Docker/Waydroid/`etmdns` 过滤 | `$XDG_DATA_HOME/mygo/cores/<tag>/`（`~/.local/share/mygo/cores/<tag>/`） |
+| **Windows** | x64、ARM64 | `HKLM\...\Cryptography\MachineGuid` + 系统启动卷序列号（`GetVolumeInformationW`） | `AF_UNIX` 套接字 + Win32 DACL 与 `SIO_AF_UNIX_GETPEERPID` 中等及以上完整性校验 | `net.Interfaces()` + 代理/WSL/Hyper-V 过滤 | `%LOCALAPPDATA%\MyGo\cores\.etcores-<tag>\<os>-<arch>\` |
+| **macOS** | Apple silicon（`arm64`）、Intel（`x64`） | `IOPlatformUUID`（`ioreg`）+ `/System/Volumes/Data` 数据卷 UUID（`diskutil`） | `AF_UNIX` 套接字 + 内核 `LOCAL_PEERCRED` UID/GID 校验 | `net.Interfaces()` + `utun`/代理/虚拟机过滤与 可选的 `scutil` 诊断 | `~/Library/Application Support/MyGo/cores/.etcores-<tag>/<os>-<arch>/` |
+| **Linux** | x64、ARM64 | `/etc/machine-id`（回退 `/var/lib/dbus/machine-id`） | `AF_UNIX` 套接字 + 内核 `SO_PEERCRED` 与 `SO_PEERGROUPS` 校验 | `net.Interfaces()` + 代理/Docker/Waydroid/`etmdns` 过滤 | `$XDG_DATA_HOME/mygo/cores/.etcores-<tag>/<os>-<arch>/`（`~/.local/share/mygo/cores/.etcores-<tag>/<os>-<arch>/`） |
 | **Android** | ARM64（Android 10+ / API 29+） | 绑定 `ANDROID_ID` 的 `MyGoIdentityProvider` 最早时间戳胜出共识 | Binder `BridgeService` + `Os.socketpair(AF_UNIX, SOCK_STREAM)` + 当前有效签名 SHA-256 白名单 | `ConnectivityManager` 链路快照（`androidbridge.ToInterfaceSnapshots`） | 不适用（Android 应用在 APK `jniLibs` 中打包 `libeasytier_ffi.so`） |
 
 ## Windows
+
+`netaddr.LookupSystemIP` 最多并发执行三个系统查询。取消等待或清除缓存后，已占用的槽位会保留到底层调用返回。Windows 回归测试用内核事件阻塞原生线程，测量线程 CPU 时间，再通过系统解析 `localhost` 验证恢复。该测试不修改 DNS 配置，也不测量外部服务器响应时间。
 
 - **用户态与系统服务统一的 `NodeID`**：`nodeid.LocalNodeID` 以 `KEY_WOW64_64KEY` 读取注册表 `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`，并拼接 Windows 系统启动盘的 32 位十六进制卷序列号（`GetSystemWindowsDirectoryW` → `GetVolumeInformationW`）。普通桌面进程与 `LocalSystem` 服务计算出的 `NodeID` 完全一致，而克隆到新分区上的系统镜像会自动生成不同标识。
 - **本地 IPC 鉴权安全**：`bridge.SystemSocketPath`（`%ProgramData%\EasyTier MyGo\run\bridge.sock`）与 `bridge.UserSocketPath`（`%LOCALAPPDATA%\EasyTier MyGo\run\bridge.sock`）均基于 `MyGo-Helper/localipc` 保护的 `AF_UNIX` 套接字。特权助手监听器允许非沙盒的中等及以上完整性级别本地令牌连接（`DefaultHelperPermissions`），自动拒绝低完整性、受限令牌及 AppContainer 进程。
@@ -30,7 +32,8 @@
 ## Android
 
 - **去中心化跨 APK `NodeID` 共识**：针对 Android 8.0+ 按签名密钥隔离 `Settings.Secure.ANDROID_ID` 的机制，Android 消费端在自有原生插件中合入 `androidbridge/android/*.kt` 参考模板（`MyGoIdentityProvider`，`${applicationId}.mygo.netid`，声明 `com.yuanzhe.mygo.action.IDENTITY_PROVIDER`）。同系列应用同时使用 `PackageManager.queryIntentContentProviders` 与扫描 `*.mygo.netid` 权威名的 `PackageManager.getInstalledPackages(GET_PROVIDERS)` 双重发现彼此（兼容定制 OEM ROM），严格校验对端**全部**当前有效签名（`apkContentsSigners`，绝不采信已轮换的旧证书历史 `signingCertificateHistory`）均在预置 `CertAllowlist`（`DEFAULT_OFFICIAL_SHA256`）内，并执行双向最早时间戳胜出收敛（附带 `caller_node_id` / `caller_created_at_ms` 参数与 5 分钟未来时钟偏移上限，本地 `NodeID` 变更时触发 `onConverged` 回调），绑定各自应用的 `self_android_id` 落盘至 `<filesDir>/mygo_node_id.json`。`MyGoIdentityConsensus.resolve(context, force = false)` 在内存中缓存收敛记录并施加 10 分钟冷却期（`MIN_RECONCILE_INTERVAL_MS`），避免 Binder 调用与 Activity 切换反复扫描 `PackageManager` 与 `ContentResolver`。
-- **无端口生命周期感知 Binder 桥接**：`MyGoBridgeClient` 与 `MyGoBridgeBinder` 拦截单向 `FLAG_ONEWAY`（`reply == null`）异常调用，串行化重绑并清理失效 `ServiceConnection`，提供不触发 `BIND_AUTO_CREATE` 的缓存式 `isHubInstalled` 快速检测，并通过 `Os.socketpair(AF_UNIX, SOCK_STREAM)` 与 `net.FileConn` 建立纯内存流通道。在通过 `attachLifecycle(app)` 接入且 `keepAliveInBackground = false` 时，退至后台满 15 秒（`DEFAULT_IDLE_UNBIND_DELAY_MS`）即自动调用 `close()`（`unbindService`），空闲挂起期间默认拒绝后台唤醒绑定（除非显式传入 `allowBackgroundWake = true`），从而让 `Easytier-MyGo` 顺利进入 `StateStandby` 并允许 Android 12+ 缓存应用冻结器以 0% CPU 冻结闲置应用。全程不在手机上开启任何 `127.0.0.1` TCP 或 UDP 端口；在无系统 VPN 用户态协同模式（`DataplaneAndroidUserspace`）下，SOCKS5 `UDP ASSOCIATE` 直接在劫持的 `socketpair` 流内传输带长度前缀的 RFC 1928 数据报。
+- **Binder 传输**。`MyGoBridgeBinder` 在分配描述符前拒绝单向请求。`MyGoBridgeClient` 串行处理绑定，限制待处理任务数量。调用超时后无法再取走迟到的描述符。已交付的描述符由接收方关闭。无端口 SOCKS5 UDP 复用升级后的套接字对。
+- **初始可见性**。`attachLifecycle` 默认使用 `initiallyForeground = false`。仅在挂载时已有启动的 Activity 才设为真。回调报告后续状态变化。传入 `onForegroundChanged` 时，`autoIdleUnbind` 默认为假，由 Go 管理挂起与最终清理。未传入回调时，即使初始隐藏，Kotlin 也会安排空闲解绑（默认 15 秒，后台保活关闭）。挂起后可通过进入前台、调用 `wake()` 或显式指定 `allowBackgroundWake` 恢复绑定。
 - **Android 11+ 网卡快照与蜂窝 CGNAT 剔除**：`MyGoNetworkSnapshot` 通过 `ConnectivityManager.getAllNetworks()` 与 `getLinkProperties()` 向 `netaddr.RegisterInterfaceProvider` 提供网卡信息以绕过 `NETLINK_ROUTE` 封锁，并显式标记 `TRANSPORT_CELLULAR` 及蜂窝网卡前缀（`rmnet`、`v4-rmnet`、`ccmni`、`pdp_ip`、`clat`、`wwan`），防止移动运营商 CGNAT（`100.64.0.0/10`）误触发虚拟网提示或向公网发出 `100.100.100.100:53` MagicDNS 查询。
 
 ## 自动化测试与验证覆盖

@@ -21,10 +21,7 @@ func computeLocalNodeID(_ func() (NodeID, error)) (NodeID, error) {
 		return NodeID{}, fmt.Errorf("%w: windows MachineGuid unavailable", ErrUnavailable)
 	}
 	serialHex, _ := readWindowsSystemBootVolumeSerial()
-	if serialHex != "" {
-		return Derive("windows", guid, serialHex), nil
-	}
-	return Derive("windows", guid), nil
+	return volumeIdentity("windows", guid, serialHex)
 }
 
 // readWindowsMachineGUID reads HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid

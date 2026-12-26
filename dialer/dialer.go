@@ -1,5 +1,5 @@
 // Package dialer provides an overlay-aware TCP and UDP dialer that blocks proxy
-// Fake-IPs (198.18.0.0/15), falls back to direct MagicDNS / Hub DNS resolution,
+// Fake-IPs (198.18.0.0/15), confines overlay names to MagicDNS or Hub DNS,
 // and transparently tunnels TCP (SOCKS5 CONNECT) and UDP (SOCKS5 UDP ASSOCIATE,
 // both standard UDP relay and portless stream-framed UDP over Unix socket /
 // Android Os.socketpair).
@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/YuanZhe-99/MyGo-Network/bridge"
+	"github.com/YuanZhe-99/MyGo-Network/internal/workcache"
 	"github.com/YuanZhe-99/MyGo-Network/netaddr"
 )
 
@@ -65,9 +66,7 @@ type Dialer struct {
 	forceProxy     bool
 	shouldProxy    func(host string) bool
 
-	statusMu     sync.Mutex
-	cachedStatus *bridge.Status
-	cachedAt     time.Time
+	status *workcache.Cache[struct{}, *bridge.Status]
 }
 
 // New constructs an overlay-aware Dialer with sensible defaults.
@@ -86,9 +85,10 @@ func New(cfg Config) *Dialer {
 	}
 	lookup := cfg.SystemLookupIP
 	if lookup == nil {
-		lookup = defaultLookupIP
+		lookup = netaddr.LookupSystemIP
 	}
 	return &Dialer{
+		status:         workcache.New[struct{}, *bridge.Status](1, 1),
 		base:           base,
 		bridgeClient:   cfg.Bridge,
 		proxyAddr:      strings.TrimSpace(cfg.ProxyAddr),
@@ -113,7 +113,7 @@ func TCPProxyOpener(proxyAddr string, base *net.Dialer) ProxyConnOpener {
 }
 
 // DialContext connects to addr over TCP or UDP, blocking proxy Fake-IPs,
-// applying direct MagicDNS / Hub DNS fallback, and tunneling over SOCKS5
+// selecting dedicated overlay DNS, and tunneling over SOCKS5
 // (TCP CONNECT or UDP ASSOCIATE) whenever proxy routing applies.
 // Inputs: ctx, network ("tcp"/"tcp4"/"tcp6"/"udp"/"udp4"/"udp6"), and host:port addr.
 // Returns: a connected net.Conn (*SOCKS5UDPConn for proxied UDP), or an error.
@@ -151,10 +151,6 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 			var target netip.AddrPort
 			if ip, err := netip.ParseAddr(host); err == nil {
 				target = netip.AddrPortFrom(ip.Unmap(), port)
-			} else if ips, err := d.resolveRealIPs(ctx, host, hubDNS); err == nil && len(ips) > 0 {
-				if a, ok := netip.AddrFromSlice(ips[0]); ok {
-					target = netip.AddrPortFrom(a.Unmap(), port)
-				}
 			}
 			conn, err := DialSOCKS5UDP(ctx, opener, target)
 			if err != nil {
@@ -196,10 +192,6 @@ func (d *Dialer) DialUDP(ctx context.Context, target string) (net.PacketConn, ne
 		var dst netip.AddrPort
 		if ip, err := netip.ParseAddr(host); err == nil {
 			dst = netip.AddrPortFrom(ip.Unmap(), port)
-		} else if ips, err := d.resolveRealIPs(ctx, host, hubDNS); err == nil && len(ips) > 0 {
-			if a, ok := netip.AddrFromSlice(ips[0]); ok {
-				dst = netip.AddrPortFrom(a.Unmap(), port)
-			}
 		}
 		sc, err := DialSOCKS5UDP(ctx, opener, dst)
 		if err != nil {
@@ -224,7 +216,7 @@ func (d *Dialer) DialUDP(ctx context.Context, target string) (net.PacketConn, ne
 	return pc, dst, nil
 }
 
-// dialDirect resolves host with Fake-IP filtering and MagicDNS/Hub-DNS fallback,
+// dialDirect resolves host with Fake-IP filtering and dedicated overlay DNS,
 // then dials the first reachable real IP via d.base.
 func (d *Dialer) dialDirect(ctx context.Context, network, host, portStr, hubDNS string) (net.Conn, error) {
 	if ip := net.ParseIP(host); ip != nil {
@@ -248,8 +240,7 @@ func (d *Dialer) dialDirect(ctx context.Context, network, host, portStr, hubDNS 
 	return nil, lastErr
 }
 
-// resolveRealIPs resolves host via the system resolver, stripping Fake-IPs and
-// falling back to direct Hub DNS / Tailscale Quad100 / EasyTier MagicDNS.
+// resolveRealIPs confines overlay names to dedicated DNS and filters ordinary system answers.
 func (d *Dialer) resolveRealIPs(ctx context.Context, host, hubDNS string) ([]net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		if netaddr.IsFakeIP(ip) {
@@ -258,6 +249,21 @@ func (d *Dialer) resolveRealIPs(ctx context.Context, host, hubDNS string) ([]net
 		return []net.IP{ip}, nil
 	}
 	var realIPs []net.IP
+	lh := strings.ToLower(strings.TrimSuffix(host, "."))
+	if netaddr.IsBareOverlayZone(lh) {
+		return nil, errors.New("dialer: overlay zone is not a host")
+	}
+	if hubDNS != "" && isDefaultOverlayHost(lh) {
+		return netaddr.LookupHostAt(ctx, hubDNS, lh)
+	}
+	switch {
+	case strings.HasSuffix(lh, ".mygo.internal"):
+		return nil, errors.New("dialer: missing network DNS resolver")
+	case strings.HasSuffix(lh, ".ts.net"):
+		return netaddr.LookupHostAt(ctx, d.tsDNSAddr, lh)
+	case strings.HasSuffix(lh, ".et.net"):
+		return netaddr.LookupHostAt(ctx, d.etDNSAddr, lh)
+	}
 	sawFake := false
 	sysIPs, sysErr := d.systemLookupIP(ctx, host)
 	for _, ip := range sysIPs {
@@ -267,26 +273,6 @@ func (d *Dialer) resolveRealIPs(ctx context.Context, host, hubDNS string) ([]net
 		}
 		if !netaddr.IsInvalidProxyOrReservedIP(ip) {
 			realIPs = append(realIPs, ip)
-		}
-	}
-	if len(realIPs) == 0 {
-		lh := strings.ToLower(strings.TrimSuffix(host, "."))
-		if hubDNS != "" && (strings.HasSuffix(lh, ".mygo.internal") || strings.HasSuffix(lh, ".et.net") || strings.HasSuffix(lh, ".ts.net")) {
-			if ips, err := netaddr.LookupHostAt(ctx, hubDNS, lh); err == nil {
-				realIPs = append(realIPs, ips...)
-			}
-		}
-		if len(realIPs) == 0 {
-			switch {
-			case strings.HasSuffix(lh, ".ts.net"):
-				if ips, err := netaddr.LookupHostAt(ctx, d.tsDNSAddr, lh); err == nil {
-					realIPs = append(realIPs, ips...)
-				}
-			case strings.HasSuffix(lh, ".et.net"):
-				if ips, err := netaddr.LookupHostAt(ctx, d.etDNSAddr, lh); err == nil {
-					realIPs = append(realIPs, ips...)
-				}
-			}
 		}
 	}
 	if len(realIPs) == 0 {
@@ -309,6 +295,12 @@ func (d *Dialer) resolveProxyAndDNS(ctx context.Context, host string) (ProxyConn
 	if opener == nil && d.proxyAddr != "" {
 		opener = TCPProxyOpener(d.proxyAddr, d.base)
 	}
+	if d.forceProxy && opener != nil {
+		return opener, hubDNS, true
+	}
+	if d.shouldProxy != nil && opener != nil {
+		return opener, hubDNS, d.shouldProxy(host)
+	}
 
 	var st *bridge.Status
 	if d.bridgeClient != nil {
@@ -318,7 +310,7 @@ func (d *Dialer) resolveProxyAndDNS(ctx context.Context, host string) (ProxyConn
 				hubDNS = st.DNSAddr
 			}
 			if opener == nil {
-				if st.Dataplane == bridge.DataplaneUserspaceSOCKS5 || st.Dataplane == bridge.DataplaneAndroidUserspace {
+				if RequiresProxy(*st) {
 					opener = d.bridgeClient.OpenSOCKS5
 				} else if st.Socks5Addr != "" {
 					opener = TCPProxyOpener(st.Socks5Addr, d.base)
@@ -336,36 +328,27 @@ func (d *Dialer) resolveProxyAndDNS(ctx context.Context, host string) (ProxyConn
 	if d.shouldProxy != nil {
 		return opener, hubDNS, d.shouldProxy(host)
 	}
-	if st != nil && (st.Dataplane == bridge.DataplaneUserspaceSOCKS5 || st.Dataplane == bridge.DataplaneAndroidUserspace) {
-		if isOverlayTarget(host, st) {
-			return opener, hubDNS, true
-		}
-	}
 	return opener, hubDNS, isDefaultOverlayHost(host)
 }
 
 // peekBridgeStatus returns a briefly cached bridge.Status (5s TTL) without blocking long.
 func (d *Dialer) peekBridgeStatus(ctx context.Context) *bridge.Status {
-	d.statusMu.Lock()
-	if d.cachedStatus != nil && time.Since(d.cachedAt) < 5*time.Second {
-		cp := *d.cachedStatus
-		d.statusMu.Unlock()
-		return &cp
-	}
-	d.statusMu.Unlock()
+	st, _ := d.status.Get(ctx, struct{}{}, 400*time.Millisecond, 5*time.Second, time.Second, func(job context.Context) (*bridge.Status, error) {
+		s, err := d.bridgeClient.Status(job)
+		if err != nil {
+			return nil, err
+		}
+		return &s, nil
+	})
+	return st
+}
 
-	sctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
-	defer cancel()
-	st, err := d.bridgeClient.Status(sctx)
-	if err != nil {
-		return nil
-	}
-	d.statusMu.Lock()
-	cp := st
-	d.cachedStatus = &cp
-	d.cachedAt = time.Now()
-	d.statusMu.Unlock()
-	return &st
+// InvalidateStatus drops the cached capabilities on a bridge or routing transition.
+func (d *Dialer) InvalidateStatus() { d.status.Clear() }
+
+// RequiresProxy reports whether an overlay path must bypass the kernel routing table.
+func RequiresProxy(st bridge.Status) bool {
+	return st.Dataplane == bridge.DataplaneUserspaceSOCKS5 || st.Dataplane == bridge.DataplaneAndroidUserspace || (st.Dataplane == bridge.DataplaneAndroidVPN && !st.CallerRouted)
 }
 
 // isDefaultOverlayHost reports whether host is an overlay FQDN or CGNAT IP.
@@ -378,47 +361,6 @@ func isDefaultOverlayHost(host string) bool {
 		return true
 	}
 	return false
-}
-
-// isOverlayTarget reports whether host targets an overlay network hosted by st.
-func isOverlayTarget(host string, st *bridge.Status) bool {
-	if isDefaultOverlayHost(host) {
-		return true
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	// When the hub runs in userspace mode, private/ULA targets matching a
-	// connected overlay subnet's prefix (e.g. 10.126.126.x) should traverse SOCKS5.
-	v4 := ip.To4()
-	if v4 != nil && st != nil {
-		for _, n := range st.Networks {
-			if !n.Connected || n.SelfIPv4 == "" {
-				continue
-			}
-			selfIP := net.ParseIP(n.SelfIPv4).To4()
-			if selfIP != nil && selfIP[0] == v4[0] && selfIP[1] == v4[1] && selfIP[2] == v4[2] {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// defaultLookupIP performs a standard OS DNS lookup.
-func defaultLookupIP(ctx context.Context, host string) ([]net.IP, error) {
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]net.IP, 0, len(addrs))
-	for _, a := range addrs {
-		if a.IP != nil {
-			out = append(out, a.IP)
-		}
-	}
-	return out, nil
 }
 
 // DialSOCKS5TCP opens a SOCKS5 stream via open and executes RFC 1928 NO-AUTH +

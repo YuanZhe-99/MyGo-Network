@@ -58,6 +58,8 @@ const (
 	OpResolve Op = "resolve"
 	// OpWatch subscribes to coalesced status and peer updates over a streaming connection.
 	OpWatch Op = "watch"
+	// OpWatchCapabilities subscribes to routing changes without peer enumeration.
+	OpWatchCapabilities Op = "watch.capabilities"
 	// OpServiceRegister registers a local sibling application's service port and metadata for the connection's lifetime.
 	OpServiceRegister Op = "service.register"
 	// OpServiceUnregister explicitly unregisters a previously registered local service.
@@ -129,16 +131,22 @@ type Status struct {
 // NetworkStatus describes one active or configured hub overlay network using
 // only its non-reversible PublicNetID (never network_secret or NetKey bytes).
 type NetworkStatus struct {
-	ID             string `json:"id"`
-	Kind           string `json:"kind"`
-	Name           string `json:"name"`
-	PublicNetID    string `json:"public_net_id"`
-	Connected      bool   `json:"connected"`
-	SelfIPv4       string `json:"self_ipv4,omitempty"`
-	SelfIPv6       string `json:"self_ipv6,omitempty"`
-	MagicDNSDomain string `json:"magic_dns_domain,omitempty"`
-	ScopedDomain   string `json:"scoped_domain,omitempty"`
-	PeerCount      int    `json:"peer_count,omitempty"`
+	CapabilitiesKnown bool `json:"capabilities_known,omitempty"`
+	ScopedSOCKS5      bool `json:"scoped_socks5,omitempty"`
+	InboundTCP        bool `json:"inbound_tcp,omitempty"`
+	// LoopbackTCPPorts lists registered ports eligible for native IPv4 loopback delivery.
+	// The listener owner must confirm its own socket before using this optional v1 field.
+	LoopbackTCPPorts string `json:"loopback_tcp_ports,omitempty"`
+	ID               string `json:"id"`
+	Kind             string `json:"kind"`
+	Name             string `json:"name"`
+	PublicNetID      string `json:"public_net_id"`
+	Connected        bool   `json:"connected"`
+	SelfIPv4         string `json:"self_ipv4,omitempty"`
+	SelfIPv6         string `json:"self_ipv6,omitempty"`
+	MagicDNSDomain   string `json:"magic_dns_domain,omitempty"`
+	ScopedDomain     string `json:"scoped_domain,omitempty"`
+	PeerCount        int    `json:"peer_count,omitempty"`
 }
 
 // ServiceRegistration advertises a local sibling app's listening service so
@@ -174,6 +182,7 @@ type LeaseRequest struct {
 
 // PeerRecord describes one remote node discovered across the hub's overlay networks.
 type PeerRecord struct {
+	Paths            []PeerPath            `json:"paths,omitempty"`
 	NodeID           nodeid.NodeID         `json:"node_id"`
 	NodeIDFormatted  string                `json:"node_id_formatted,omitempty"`
 	ComputerID       string                `json:"computer_id,omitempty"`
@@ -222,23 +231,54 @@ type ForwardHeader struct {
 	NetworkID    string        `json:"network_id,omitempty"`
 }
 
-// WatchEvent carries one coalesced update emitted on an OpWatch stream.
+const (
+	CapabilityListenTCP         = "listen.accept.tcp"
+	CapabilityScopedSOCKS5      = "proxy.socks5.scoped"
+	CapabilityWatchCapabilities = "watch.capabilities"
+)
+
+// WatchEvent carries a coalesced update. Full replaces the peer set, including
+// an explicit empty array. Revision increases within one negotiated stream.
 type WatchEvent struct {
-	Kind   string       `json:"kind"`
-	Status *Status      `json:"status,omitempty"`
-	Peers  []PeerRecord `json:"peers,omitempty"`
+	Kind     string       `json:"kind"`
+	Status   *Status      `json:"status,omitempty"`
+	Peers    []PeerRecord `json:"peers,omitzero"`
+	Full     bool         `json:"full,omitempty"`
+	Revision uint64       `json:"revision,omitempty"`
+}
+
+// normalizeWatchPeers restores empty peer sets omitted by legacy v1 encoders.
+func normalizeWatchPeers(ev *WatchEvent) {
+	if ev.Peers != nil {
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(ev.Kind))
+	if ev.Full || kind == "snapshot" || kind == "peers" || (kind == "update" && ev.Revision == 0) {
+		ev.Peers = []PeerRecord{}
+	}
+}
+
+// hasCapability matches a normalized capability token.
+func hasCapability(st Status, name string) bool {
+	for _, c := range st.Capabilities {
+		if strings.EqualFold(strings.TrimSpace(c), name) {
+			return true
+		}
+	}
+	return false
 }
 
 // Request is one NDJSON line sent from a bridge client to the hub server.
 type Request struct {
-	Protocol string               `json:"protocol"`
-	Version  int                  `json:"version"`
-	Op       Op                   `json:"op"`
-	Resolve  *ResolveQuery        `json:"resolve,omitempty"`
-	Service  *ServiceRegistration `json:"service,omitempty"`
-	Lease    *LeaseRequest        `json:"lease,omitempty"`
-	Listen   *ListenRequest       `json:"listen,omitempty"`
-	Forward  *ForwardHeader       `json:"forward,omitempty"`
+	WatchSnapshots bool                 `json:"watch_snapshots,omitempty"`
+	Protocol       string               `json:"protocol"`
+	Version        int                  `json:"version"`
+	Op             Op                   `json:"op"`
+	Resolve        *ResolveQuery        `json:"resolve,omitempty"`
+	Service        *ServiceRegistration `json:"service,omitempty"`
+	Lease          *LeaseRequest        `json:"lease,omitempty"`
+	Listen         *ListenRequest       `json:"listen,omitempty"`
+	Forward        *ForwardHeader       `json:"forward,omitempty"`
 }
 
 // Response is one NDJSON line returned from the hub server to a bridge client.
@@ -257,7 +297,7 @@ type Response struct {
 // IsKnownOp reports whether op is a supported mygo-netbridge/v1 operation.
 func IsKnownOp(op Op) bool {
 	switch op {
-	case OpStatus, OpPeers, OpResolve, OpWatch,
+	case OpStatus, OpPeers, OpResolve, OpWatch, OpWatchCapabilities,
 		OpServiceRegister, OpServiceUnregister,
 		OpLeaseAcquire, OpLeaseRelease,
 		OpProxySOCKS5, OpListenAccept, OpForward:
@@ -347,7 +387,7 @@ func ValidateLeaseRequest(req *LeaseRequest) error {
 	return nil
 }
 
-// ValidateListenRequest checks and normalizes a ListenRequest payload.
+// ValidateListenRequest normalizes a TCP stream request. Registrations can also advertise UDP.
 func ValidateListenRequest(req *ListenRequest) error {
 	if req == nil {
 		return fmt.Errorf("%w: missing listen payload", ErrInvalidRequest)
@@ -364,7 +404,7 @@ func ValidateListenRequest(req *ListenRequest) error {
 	if req.Port == 0 {
 		return fmt.Errorf("%w: listen port must be non-zero", ErrInvalidRequest)
 	}
-	if req.Proto != "tcp" && req.Proto != "udp" {
+	if req.Proto != "tcp" {
 		return fmt.Errorf("%w: unsupported proto %q", ErrInvalidRequest, req.Proto)
 	}
 	return nil

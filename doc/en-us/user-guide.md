@@ -7,7 +7,7 @@ This guide walks through installing `MyGo-Network`, choosing the right integrati
 Require `MyGo-Network` in a Go **1.27.5+** module:
 
 ```sh
-go get github.com/YuanZhe-99/MyGo-Network@v0.2.1
+go get github.com/YuanZhe-99/MyGo-Network@v0.3.0
 ```
 
 Choose one of two integration profiles depending on how your application communicates:
@@ -61,7 +61,7 @@ func InspectLocalAndRemoteTarget(rawInput string) error {
 
 `bridge.NewDefaultClient()` automatically checks any registered platform dialer first (Android Binder `Os.socketpair`) and then desktop Unix sockets (`bridge.SystemSocketPath()` followed by `bridge.UserSocketPath()`). If EasyTier MyGo is not installed or its App Network Assistant is turned off, `client.Status(ctx)` returns `bridge.ErrUnavailable` immediately so your app continues in standalone/direct mode with zero delay.
 
-- **Lifecycle-aware zero-polling coordinator (`bridge.Manager`)**: Wrap `bridge.Client` in `bridge.NewManager` instead of polling `Status`/`Peers` on timers. Client-role apps use `BackgroundSuspend` (default) to close all hub connections and call `OnIdleSuspend` (`unbindService` on Android) `15s` after leaving foreground with zero active leases; server-role apps accepting unsolicited background inbound connections use `BackgroundPassiveInbound` to close `OpWatch` with zero idle hub lease while keeping `ServiceRegistration` (and userspace-only `ListenInbound`) open on `epoll_wait`. Hold hub wake leases strictly during active transfers or sessions via `mgr.AcquireActivity(reason)`.
+- **Lifecycle**. Initialize `bridge.ManagerConfig.InitialForeground` from visibility and call `SetForeground` on changes. `BackgroundSuspend` closes managed connections after 15 seconds of background inactivity by default. `BackgroundPassiveInbound` keeps a configured service and drops the topology watch. It can watch capabilities and accept negotiated TCP streams. Release each `AcquireActivity` reference when its session ends.
 - **Dynamic ports & unified 3-channel discovery (`endpoints.ListenDynamicTCP`, `landisc`, `peerdisc`)**: Bind a conflict-free OS-allocated TCP port via `endpoints.ListenDynamicTCP(host, preferredPort)`, encode it into compact 32-byte standalone EasyTier hostnames via `peerdisc.FormatMeshHostname(service, nodeIDHex, port)`, enable zero-custom-port Channel 3 LAN mDNS (`_mygo._tcp.local.`) via `peerdisc.Config{EnableLAN: true}` and `Engine.SetLocalAdvertisement` (auto-tearing down its `:5353` socket with a `TTL=0` goodbye on `SetSuspended(true)`), and use `peerdisc.Engine` (`BuildSnapshot`, `Refresh`, `ResolveNodeID`) for deduplicated per-network device lists (including `"lan"`) and parallel `<450ms` on-demand resolution.
 - **Low-level sessions**: Direct `client.Status`, `client.Watch`, `client.Resolve`, `client.RegisterServiceSession`, and `client.AcquireLease` remain available when custom orchestration is required; closing any `*bridge.Session` or exiting releases resources automatically on socket EOF.
 
@@ -71,12 +71,14 @@ If your P2P application lets users configure an in-app `no_tun` EasyTier network
 
 1. Construct one persistent `arb := arbitrator.New(arbitrator.Options{})` for your daemon or controller.
 2. On every configuration change or `bridge.Watch` event, pass your configured networks (`[]arbitrator.NetworkConfig`) and the latest `*bridge.Status` (`nil` if unreachable) to `arb.Evaluate(configs, hubStatus)`.
-3. Pause local `no_tun` engines for networks returning `arbitrator.DelegatedToHub` (EasyTier MyGo already connects that exact network, matched via non-reversible `netkey.EasyTierKey(name, secret).PublicID()`), and run local engines only for `arbitrator.RunStandalone` (debounced by `3s` on hub disconnect).
+3. Follow the per-network decision. Set `NetworkConfig.RequireInboundTCP` for a server that needs inbound TCP. With `CapabilitiesKnown`, only a connected match advertising `InboundTCP` can satisfy that requirement. Stop the standalone engine on `DelegatedToHub` and run it on `RunStandalone`. Respect the disconnect debounce (default 3 seconds).
 4. On desktop, resolve `etcores.PinnedAsset(runtime.GOOS, runtime.GOARCH)` and call `etcores.EnsureInstalled` **only** when at least one network needs `RunStandalone`. Verified binaries unpack atomically into `etcores.SharedDir()` so all MyGo apps on the user account share one cached `easytier-core` + `easytier-cli` pair.
+
+Use `netaddr.DetectLocalEndpoints` for passive reads. For a user-requested diagnostic see [Lifecycle and path ownership](app-integration.md#lifecycle-and-path-ownership).
 
 ## 5. Sanitizing Endpoints, 3-Tier Probing, and Overlay Dialing (`netaddr`, `endpoints`, `dialer`)
 
-Proxy software (Clash, Mihomo, Sing-box, Surge) and virtual bridges (Docker, WSL, Waydroid, mobile carrier CGNAT) frequently inject unreachable IPs or `198.18.0.0/15` Fake-IP DNS answers that break peer discovery and TLS certificate pinning. Combine `netaddr`, `endpoints`, and `dialer` to eliminate these failure modes:
+Pass manual overrides and discovered names unchanged to the dialer for both TCP and UDP. Direct overlay names use only the assistant DNS or the corresponding MagicDNS resolver. Never retry them through system DNS. For proxied names, let SOCKS5 resolve the destination and reuse the address from `DialUDP` in `WriteTo`. This example assumes one unambiguous network. See [Lifecycle and path ownership](app-integration.md#lifecycle-and-path-ownership) for scoped proxies.
 
 ```go
 package guide
@@ -104,8 +106,7 @@ func AdvertiseAndConnect(
 		hubPtr = &st
 	}
 
-	// 1. Collect proxy-clean local endpoints (automatically strips proxy TUNs, cellular CGNAT,
-	//    198.18.0.0/15 Fake-IPs, VM bridges, and 100.100.100.2 / 100.100.100.53 Fusion sentinels).
+	// 1. Collect filtered local endpoints.
 	myEndpoints := netaddr.DetectLocalEndpoints(ctx, listenPort, hubPtr)
 
 	// 2. Sanitize peer-advertised endpoints (blocks loopback self-dial traps unless SameHostVerified).
@@ -117,9 +118,7 @@ func AdvertiseAndConnect(
 	dCfg := dialer.Config{Bridge: client}
 	if hubPtr != nil {
 		dCfg.HubDNSAddr = hubPtr.DNSAddr
-		if hubPtr.Dataplane == bridge.DataplaneUserspaceSOCKS5 ||
-			hubPtr.Dataplane == bridge.DataplaneAndroidUserspace ||
-			(hubPtr.Dataplane == bridge.DataplaneAndroidVPN && !hubPtr.CallerRouted) {
+		if dialer.RequiresProxy(*hubPtr) {
 			dCfg.OpenProxyConn = client.OpenSOCKS5
 		}
 	}
@@ -160,13 +159,13 @@ On Android (`minSdk 29`, `targetSdk 36`), embed the reference Kotlin templates (
 1. **Manifest integration**: Declare `MyGoIdentityProvider` (`${applicationId}.mygo.netid`, `android:exported="true"`, `<intent-filter>` action `com.yuanzhe.mygo.action.IDENTITY_PROVIDER`), `ACCESS_NETWORK_STATE`, and `<queries>` entries for `com.yuanzhe.mygo.action.IDENTITY_PROVIDER` and `com.yuanzhe.easytiermygo` so sibling identity consensus and `com.yuanzhe.easytiermygo.BridgeService` binding work across Android 11+ package visibility rules.
 2. **Pre-populated allowlist & cooldown-cached convergence**: `MyGoCertAllowlist` initializes with `DEFAULT_OFFICIAL_SHA256` (mirroring Go's `DefaultOfficialCertFingerprints()` / `NewOfficialCertAllowlist()`). `MyGoIdentityConsensus` performs dual sibling discovery (`queryIntentContentProviders` plus `getInstalledPackages(GET_PROVIDERS)` scanning `*.mygo.netid` authorities for OEM ROM compatibility), caches the converged record in memory with a 10-minute cooldown (`MIN_RECONCILE_INTERVAL_MS` in `resolve(context, force = false)`), and invokes the optional `MyGoIdentityConsensus.onConverged` callback whenever the local `NodeID` changes.
 3. **Backup exclusion**: Exclude `<filesDir>/mygo_node_id.json` from Android cloud Auto Backup so restoring app data onto a new phone never clones an old device's `NodeID` (`ResolveIdentity` and `MyGoIdentityConsensus` also bind every record to the local app's own `self_android_id` and regenerate on mismatch).
-4. **Runtime registration & lifecycle auto-unbind**: Attach `MyGoBridgeClient.attachLifecycle(app, onForegroundChanged)` (default `keepAliveInBackground = false`, automatic `15s` idle `unbindService`), pass `androidbridge.IdleSuspendHook()` to `bridge.ManagerConfig.OnIdleSuspend`, and call `androidbridge.RegisterNativeProvider(provider, filesDir, packageName)` during app initialization to wire `nodeid.RegisterAndroidProvider`, `bridge.RegisterPlatformDialer`, and `netaddr.RegisterInterfaceProvider` in one step.
+4. **Lifecycle**. Call `androidbridge.RegisterNativeProvider(provider, filesDir, packageName)` at startup. `MyGoBridgeClient.attachLifecycle` defaults to hidden. Match `initiallyForeground` to `ManagerConfig.InitialForeground` and forward visibility changes to `SetForeground`. With this callback, leave `autoIdleUnbind` off. After registration, wire `androidbridge.IdleSuspendHook()` to both `OnIdleSuspend` and `OnClose`. Hooks apply only to that registration. Retire the old manager and its native binding before replacing the provider.
 
 ## 7. Quick Reference and Troubleshooting
 
 | Symptom | Cause and Resolution |
 |---|---|
-| `dialer.ErrFakeIPBlocked` returned when dialing a hostname | The host's system DNS is intercepted by a Fake-IP proxy (`198.18.0.0/15`) and direct MagicDNS/Hub DNS could not resolve the name. Ensure `dialer.Config.HubDNSAddr` is populated from `bridge.Status.DNSAddr` when using `*.mygo.internal` names, or pass a valid IP/public domain. |
-| Android app cannot reach overlay virtual IPs while Clash VPN is active | When Clash holds Android's `VpnService`, EasyTier MyGo runs in `DataplaneAndroidUserspace` (`Mode B`). Always dial through `dialer.New` with `OpenProxyConn: client.OpenSOCKS5` (and accept inbound streams via `client.ListenInbound`) rather than calling raw `net.Dial` against virtual IPs. |
+| `dialer.ErrFakeIPBlocked` | Check for a Fake-IP literal or an ordinary hostname whose system answers included Fake-IPs and no usable address. For a direct overlay DNS error, check the dedicated resolver. `*.mygo.internal` requires `HubDNSAddr` or a discovered `Status.DNSAddr`. |
+| Android VPN excludes the caller | Check `dialer.RequiresProxy` and select a SOCKS5 opener for the target network. Set `ForceProxy` for mandatory proxy routes. Check inbound support separately with `bridge.SupportsInboundTCP`. |
 | Remote peer connections arrive from `127.0.0.1` in `no_tun` mode | Userspace EasyTier and Tailscale forward inbound virtual connections over host loopback. Never trust `RemoteAddr == 127.0.0.1` as local-host authorization; authenticate peers cryptographically and keep `FilterOptions.AllowLoopback: false` for remote endpoint lists. |
-| Android background app drains battery or misses unsolicited inbound wakeups | Use `bridge.Manager`: client-role apps should keep the default `BackgroundSuspend` policy (tearing down `OpWatch` and calling `MyGoBridgeClient.close()` after `15s` so `Easytier-MyGo` enters `StateStandby`), whereas server-role apps awaiting unsolicited PC->Phone connections should use `BackgroundPassiveInbound` (closing `OpWatch` with zero idle `AcquireLease` while keeping `ServiceRegistration` open) and call `AcquireActivity` only while an active session runs. |
+| Android loses passive inbound service | Check the registration, `OnInbound` and `ManagerSnapshot.InboundError`. A pending `InboundListening` waiter alone does not confirm delivery. Let the manager own the idle timer. |

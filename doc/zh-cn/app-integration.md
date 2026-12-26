@@ -35,7 +35,7 @@ func InitIdentityAndParseInput(userInput string) error {
 	if err != nil {
 		return err
 	}
-	// UI display: "e4a9 1c08 7b3d 2f10"; wire/storage key: "e4a91c087b3d2f10"
+	// Format groups digits for display. Hex returns the compact identifier for storage and transport.
 	fmt.Println("This device NodeID:", selfID.Format(), "hex:", selfID.Hex())
 
 	target, err := nodeid.ParseTarget(userInput)
@@ -56,14 +56,14 @@ func InitIdentityAndParseInput(userInput string) error {
 
 ### 2.2 Android `MyGoIdentityProvider`（无需更换现有 APK 签名证书的“最早时间戳胜出”共识）
 
-在 Android 8.0+ 上，不同签名证书的 APK 读取到的 `Settings.Secure.ANDROID_ID` 彼此不同。为了在**不更换现有各应用 APK 签名证书**的前提下，确保同一台手机上所有支持该功能的 MyGo 应用与 `Easytier MyGo` 无论按何种先后顺序安装（哪怕半年后才加装 `Easytier MyGo`）都拥有**完全相同且中途绝不跳变的 `4x4` `NodeID`**，每款 Android 应用均在自有原生插件中合入 `androidbridge/android/*.kt` 参考模板：
+Android 8.0+ 的 `Settings.Secure.ANDROID_ID` 与签名密钥相关。只要保留较早记录的可信提供方持续可访问，不同签名的应用就能收敛到同一 `4x4` `NodeID`。离线独立安装时初始结果可能不同，清除全部记录后也无法保证恢复旧共识。各宿主使用 `androidbridge/android/*.kt` 模板。
 
-1. **Manifest `ContentProvider` 与双重兄弟发现**：应用声明导出 `MyGoIdentityProvider`（authority 为 `${applicationId}.mygo.netid`），携带 `<intent-filter><action android:name="com.yuanzhe.mygo.action.IDENTITY_PROVIDER" /></intent-filter>` 与对应的 `<queries>` 声明。运行期 `MyGoIdentityConsensus` 同时结合 `PackageManager.queryIntentContentProviders(Intent(ACTION_IDENTITY_PROVIDER))` 与扫描可见导出 Provider 中以 `.mygo.netid` 结尾权威名的 `PackageManager.getInstalledPackages(GET_PROVIDERS)` 回退策略，避免在不对 `<provider>` 索引 `<intent-filter>` 的定制 OEM Android ROM 上漏发现兄弟应用。
-2. **预置多签名证书 SHA-256 白名单鉴权**：`MyGoCertAllowlist` 默认预置官方发布版 APK 的当前有效签名证书 SHA-256 指纹（`DEFAULT_OFFICIAL_SHA256`，与 Go 侧 `DefaultOfficialCertFingerprints()` 及 `NewOfficialCertAllowlist()` 保持一致）。`MyGoIdentityProvider.call("get_node_id")` 与 `MyGoIdentityConsensus.resolve` 均通过 `PackageManager.GET_SIGNING_CERTIFICATES`（`apkContentsSigners`）校验对端全部当前有效签名证书是否命中白名单（非官方签名 APK 一律拒绝；Debug 或同签名构建额外允许同签名对端互访）。
+1. **发现**。导出 `${applicationId}.mygo.netid` 对应的 `MyGoIdentityProvider`，声明 `com.yuanzhe.mygo.action.IDENTITY_PROVIDER` 动作及匹配的 `<queries>`。只有动作查询成功、且定向查询证实本机已启用并导出的提供方未被索引时，才枚举可见提供方。
+2. **信任**。`MyGoCertAllowlist` 逐一核对 `apkContentsSigners` 的当前签名是否在已登记的指纹中。仅可调试宿主额外接受完整相同的当前签名集合。与调用 UID 关联的其他包均须通过验证。桥接在绑定前和连接回调时比对 UID、安装及更新时间和当前签名，绑定失效时清除安装状态缓存。
 3. **双向 `Earliest-Timestamp Wins`（最早时间戳胜出）收敛与跨机备份防碰撞**：
-   - 应用启动时，`androidbridge.ResolveIdentity` 与 `MyGoIdentityConsensus` 读取本地 `<filesDir>/mygo_node_id.json`（记录 `{node_id, self_android_id, created_at_ms}`）。若 `self_android_id` 与当前手机的 `ANDROID_ID` 不一致（例如通过云备份恢复到了新手机上），立即自动作废旧缓存；同时应在 Android 备份规则（`android:fullBackupContent` / `dataExtractionRules`）中排除 `mygo_node_id.json`。
+   - `<filesDir>/mygo_node_id.json` 只由一方管理。使用 `MyGoIdentityConsensus` 时，给 `RegisterNativeProvider` 传入空状态目录。仅用 Go 的宿主可将独立目录交给 `androidbridge.ResolveIdentity`，由它在进程内串行完成读取、比较和原子写入。两种实现均在接受备份记录前核对 `self_android_id` 与当前手机的 `ANDROID_ID`。请在 Android 备份规则（`android:fullBackupContent` / `dataExtractionRules`）中排除此文件。
    - 调用兄弟 Provider（`ContentProvider.call("get_node_id", null, extras)`）时，调用方会在 `extras` 中附带自身当前有效的本地记录（`caller_node_id`、`caller_created_at_ms`）。接收侧 `MyGoIdentityProvider` 读取（或即时派生并持久化）自身记录，忽略超过 `now + 5min`（`IdentityMaxFutureSkew`）的远未来时间戳；若调用方时间戳更早，则将胜出记录绑定至**接收方自身**的 `self_android_id` 原子落盘，并在本机 `NodeID` 变更时触发可选的 `MyGoIdentityConsensus.onConverged` 回调，最后在应答 `Bundle` 中返回胜出的 `(node_id, created_at_ms)`。
-   - 若本应用是该手机上安装的第一个 MyGo 应用，则由 `HMAC-SHA256("mygo/node-id/v1", "android\x00" + lower(self_android_id))[:8]` 生成初始 `node_id` 与时间戳，后续安装的任何兄弟应用都会自动继承同一 `NodeID`。
+   - 若本应用是该手机上安装的第一个 MyGo 应用，则由 `HMAC-SHA256("mygo/node-id/v1", "android\x00" + lower(self_android_id))[:8]` 生成初始 `node_id` 与时间戳，后续安装且能与之通信的可信应用可以继承同一 `NodeID`。
    - Android 启动初始化阶段先通过 `nodeid.RegisterAndroidProvider(...)` 注入共识结果，随后业务层调用 `nodeid.LocalNodeID()` 即可与桌面端保持完全统一的代码路径。`MyGoIdentityConsensus.resolve(context, force = false)` 在内存中缓存收敛结果并施加 10 分钟冷却期（`MIN_RECONCILE_INTERVAL_MS`），避免 Binder 事务与 Activity 生命周期切换反复扫描 `PackageManager` 与 `ContentResolver`。
 
 ### 2.3 旧版 9 位数字主机 ID 隐藏兼容与控制端原地自动升级
@@ -71,7 +71,7 @@ func InitIdentityAndParseInput(userInput string) error {
 原先使用 9 位十进制主机 ID（`nodeid.KindLegacyKyokaiID`）的应用在全面切换至 `4x4` `NodeID` 时，可通过以下机制保持对旧版控制端零失联且已保存凭据免重新输入：
 
 1. **旧 9 位 ID 收拢至设置页**：应用主界面、连接输入框提示与设备历史卡片**仅展示 `4x4` `NodeID`**。原由 `Ed25519` 公钥派生的 9 位十进制 ID（如 `482 916 735`）仅在**设置 › 兼容性 › 旧版兼容 ID**中只读展示，并通过 `ServiceRegistration.Meta["kyokai_legacy_id"]` 登记，使旧版控制端仍可通过 `bridge.ResolveQuery{MetaKey: "kyokai_legacy_id", MetaValue: "482916735"}` 解析已升级的被控主机。
-2. **智能按需保留旧版主机名广播（`KeepLegacyHostBroadcast`）**：纯控制端构建（如移动端控制端）以及未开启远程被控的桌面端将 `KeepLegacyHostBroadcast` 设为 `false`，检测到 `Easytier-MyGo` 已连接相同网络时立即 100% 停用内置 EasyTier。开启了远程被控的桌面端默认设置 `KeepLegacyHostBroadcast: true`，保留轻量被控实例继续向未升级的旧控制端广播旧版网格主机名，同时外出连接优先走 App 组网助手；当所有已授权受信任设备均使用新协议连接过后，设置页提示用户可一键关闭该兼容广播。
+2. **旧版主机广播**。仅在旧版控制端依赖独立引擎通告时启用 `KeepLegacyHostBroadcast`。此时即使助手网络匹配，仍返回 `RunStandalone` 并标记 `LegacyBroadcastActive`。全部控制端支持新发现方式后即可关闭。
 3. **控制端历史记录原地自动升级（In-Place Promotion）**：握手报文在主机 `Ed25519 + ML-DSA-65` 双重签名保护下携带 8 字节 `mygo_node_id`。当新版控制端连接（或发现）一台此前以 9 位旧 ID 保存的被控主机并验签确认其 `mygo_node_id` 后，立即在原子事务内将本地已保存主机凭据、已知主机公钥指纹、自定义别名与显示配置的主键从 9 位旧 ID 原地升级替换为 `16-hex` `NodeID`（内部保留 `legacy_id` 防重映射）。
 
 ## 3. 接入 EasyTier MyGo “App 组网助手”（`mygo-netbridge/v1`）
@@ -80,12 +80,12 @@ func InitIdentityAndParseInput(userInput string) error {
 
 - **桌面端（`bridge.sock`）**：`bridge.NewDefaultClient()` 按序探测 `bridge.DefaultSocketPaths()`（优先连接特权助手的 `SystemSocketPath()`，未安装助手时自动回退至当前用户守护进程的 `UserSocketPath()`）。`bridge.sock` 与 `Easytier-MyGo` 的管理套接字 `ctl.sock` 严格物理隔离：由 `MyGo-Helper/localipc` 校验当前桌面用户身份，绝不暴露 `network_secret` 或 `tailscaled.state`，在**免授权**（`DataplaneUserspaceSOCKS5`）、**随界面**与**后台服务**（`DataplaneTUN` 或 `DataplaneUserspaceSOCKS5`）下体验完全一致。
 - **Android 端（`BridgeService` + `Os.socketpair` 双数据面完整版）**：在 Android 初始化时通过 `bridge.RegisterPlatformDialer` 注册 Binder `Os.socketpair(AF_UNIX, SOCK_STREAM)` 拨号器。以 `BIND_AUTO_CREATE` 绑定 `com.yuanzhe.easytiermygo.BridgeService` 可在后台无界面拉起 `Easytier-MyGo`（`HostImpl.startHeadless`）、校验调用方 APK 当前全部活跃签名证书是否在官方 MyGo SHA-256 白名单内、在绑定期间自动豁免 Android 12+ 后台进程冻结器（Cached-App Freezer），并在**零本地 `127.0.0.1` 端口暴露**的前提下同时支持两种数据面：
-  - **模式 A（`DataplaneAndroidVPN`）**：`MyGoVpnService` 持有系统 `tun0`（默认将官方同系列应用纳入路由并上报 `Status.CallerRouted = true`），外出连接可直接通过系统内核路由或 `OpenSOCKS5` 访问虚拟网。
-  - **模式 B（`DataplaneAndroidUserspace`，与 Clash 等第三方 VPN 100% 共存）**：当 Clash、Sing-box 等应用抢占系统唯一 `VpnService` 触发 `onRevoke()`，或用户在 `Easytier-MyGo` 中开启**无系统 VPN 协同模式**时，`Easytier-MyGo` 保持 `libeasytier_ffi.so`、`tsnet` 与 `netmux` 在纯用户态内存 gVisor `UserspaceStack` 上持续运行。业务应用的外出 TCP（`CONNECT`）与 UDP（`UDP ASSOCIATE` 流内长度前缀 RFC 1928 帧）全部经由 `client.OpenSOCKS5` 穿透，而通过 `RegisterServiceSession` 登记的本机监听端口则直接通过 `client.ListenInbound` 接收远端入站虚拟连接。
-- **角色感知零轮询生命周期管理（`bridge.Manager`）与极致省电**：避免周期轮询 `Status`/`Peers` 或常驻 24/7 唤醒租约，按应用角色选用 `bridge.NewManager` 的两种 `BackgroundPolicy` 策略：
-  - **`bridge.BackgroundSuspend`** *（客户端角色应用默认）*：仅在前台或持有活跃活动租约（`AcquireActivity`）期间维持单条 `OpWatch` 流。退至后台且活跃活动计数为 0 满 `IdleGrace`（`15s`）后，自动关闭 `OpWatch`、`ServiceRegistration` 与 `ListenInbound`，触发 `Arbitrate(nil)` 并调用 `OnIdleSuspend`（Android 上调用 `androidbridge.IdleSuspendHook()` / `MyGoBridgeClient.close()` 执行 `unbindService`），使 `Easytier-MyGo` 顺利进入零功耗 `StateStandby` 且 Android 缓存应用冻结器以 0% CPU 冻结闲置应用。
-  - **`bridge.BackgroundPassiveInbound`** *（需要在后台响应远端主动拨入的服务端角色应用）*：退至后台且无活跃活动满 `IdleGrace`（`15s`）后**关闭 `OpWatch`**（界面隐藏期间停止助手推送节点/详情快照）且**不持有空闲 `AcquireLease`**，仅以零定时器 `epoll_wait` 保留 `ServiceRegistration`（以及仅在用户态数据面如 `DataplaneAndroidUserspace` 才需要的 `ListenInbound`）。
-  - **严格按需活动租约（`AcquireActivity`）**：仅在活跃会话或传输进行期间申请引用计数活动租约；`bridge.Manager` 严格仅在 `activeRefs > 0` 期间向助手持有 `Client.AcquireLease`，归零时立即释放。
+  - **模式 A（`DataplaneAndroidVPN`）**。使用内核路由前检查 `CallerRouted`。未获路由的调用方需要代理。
+  - **模式 B（`DataplaneAndroidUserspace`）**。其他 VPN 占用系统槽位或用户选择共存模式时，组网 TCP 和 UDP 通过 SOCKS5 传输。虚拟 TCP 入站能力单独协商。
+- **生命周期（`bridge.Manager`）**。按实际可见性设置 `InitialForeground`，后续变化传给 `SetForeground`。初始隐藏的客户端从挂起状态启动。初始隐藏且配置了服务的被动监听端启动时不订阅拓扑。短时操作用 `EnsureAwake` 获取活跃状态，长会话期间持有 `AcquireActivity`，结束时调用返回的释放函数。
+  - **`BackgroundSuspend`**。最后一个活动引用释放时立即归还唤醒租约。界面隐藏且无活动达到 `IdleGrace`（默认 15 秒）后，管理器先关闭订阅、注册和入站等待，再调用 `OnIdleSuspend`。用 `OnWake` 恢复挂起的工作。
+  - **`BackgroundPassiveInbound`**。相同宽限期结束后保留服务注册，关闭拓扑订阅并清空对端列表。`watch.capabilities` 无需扫描对端即可通知路由变化。调用 `SetService(nil)` 移除服务后即可完全挂起。被动监听空闲时不持有租约。
+  - **入站流归属**。等待 TCP 入站需要已确认的 TCP 服务注册、`OnInbound` 和 `SupportsInboundTCP`（需要转发且声明了 `listen.accept.tcp`）。`ListenFilter` 可进一步限制接收。`ManagerSnapshot` 中的 `InboundListening` 表示正在等待接入，`InboundConfirmed` 需要实际成功接收流。交给 `OnInbound` 的流由接收方负责关闭，管理器退出后也一样。
 - **操作系统动态端口与统一三通道发现（`endpoints.ListenDynamicTCP`、`landisc`、`peerdisc`）**：使用 `endpoints.ListenDynamicTCP(host, preferredPort)`（当 `preferredPort` 为 `0` 或被占用时自动回退至操作系统分配空闲端口）并启用通道 3 局域网 mDNS（`peerdisc.Config{EnableLAN: true}`，底层由 `landisc` 复用共享 `SO_REUSEADDR`/`SO_REUSEPORT` `224.0.0.251:5353` 与 `_mygo._tcp.local.` 实现），彻底告别硬编码兄弟应用 TCP 与 UDP 端口表。在 `bridge.ServiceRegistration`、32 字节紧凑通道 2 网格主机名 `peerdisc.FormatMeshHostname(service, nodeIDHex, actualPort)`（`<svc>-<16hex>-<4hexport>`）与通道 3 局域网 mDNS（`Engine.SetLocalAdvertisement(actualPort, displayName, platform, meta)`——仅活跃期被动打开 `:5353`，调用 `Engine.SetSuspended(true)` 时自动发送 `TTL=0` 离线告别报文并彻底关闭套接字）中同时通告实际动态端口。`peerdisc.Engine` 在 O(N) 纯内存 `BuildSnapshot` 中自动合并通道 1（`ChannelBridge`）、通道 2（`ChannelStandalone`）与通道 3（`ChannelLAN`，`NetworkID: "lan"`，`NetworkName: "LAN"`），而 `Refresh` 与 `ResolveNodeID` 则并行执行 `<450ms` 临时端口 `landisc.Query` 查询与通道 1/2 解析，即使完全没有 `EasyTier MyGo` 和内置 EasyTier 也能在同一局域网下将 `4x4` `NodeID` 快速解析至 `<lan_ip>:<dynamic_port>`。
 
 ```go
@@ -93,93 +93,31 @@ package netsetup
 
 import (
 	"context"
-	"io"
 	"net"
 
 	"github.com/YuanZhe-99/MyGo-Network/bridge"
-	"github.com/YuanZhe-99/MyGo-Network/nodeid"
 )
 
-func ConnectAssistant(ctx context.Context) error {
-	client := bridge.NewDefaultClient()
-
-	st, err := client.Status(ctx)
-	if err != nil {
-		// Assistant not installed or disabled: continue seamlessly in standalone/direct mode.
-		return nil
-	}
-
-	// Register this app's local service so verified MyGo peers discover it over TCP 25880
-	// and Android userspace mode forwards inbound virtual streams to ListenInbound.
-	reg := bridge.ServiceRegistration{
-		AppID:   "com.example.mygoapp",
-		AppName: "MyGo Companion",
-		Service: "companion-rpc",
-		Port:    41820,
-		Protos:  []string{"tcp"},
-		Meta:    map[string]string{"version": "2"},
-	}
-	svcSession, err := client.RegisterServiceSession(ctx, reg)
-	if err != nil {
-		return err
-	}
-	defer svcSession.Close()
-
-	// Acquire a keep-awake lease only while background inbound readiness is required.
-	leaseSession, err := client.AcquireLease(ctx, bridge.LeaseRequest{
-		AppID:   "com.example.mygoapp",
-		AppName: "MyGo Companion",
-		Reason:  "background-inbound-standby",
+// Pass the bound listener's actual port and the current UI visibility.
+func ConnectAssistant(ctx context.Context, reg bridge.ServiceRegistration, visible bool, serve func(net.Conn)) *bridge.Manager {
+	mgr := bridge.NewManager(bridge.ManagerConfig{
+		Service:           &reg,
+		InitialForeground: visible,
+		BackgroundPolicy:  bridge.BackgroundPassiveInbound,
+		OnInbound: func(c net.Conn) {
+			defer c.Close()
+			serve(c) // Authenticate the peer before handling requests.
+		},
 	})
-	if err != nil {
-		return err
-	}
-	defer leaseSession.Close()
-
-	// In Android non-VPN userspace mode (Clash coexistence), accept inbound virtual TCP streams:
-	if st.Dataplane == bridge.DataplaneAndroidUserspace {
-		ln := client.ListenInbound(ctx, bridge.ListenRequest{
-			AppID:   reg.AppID,
-			Service: reg.Service,
-			Port:    reg.Port,
-			Proto:   "tcp",
-		})
-		go func() {
-			defer ln.Close()
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go handleInboundPeer(conn)
-			}
-		}()
-	}
-
-	// Resolve a target NodeID across all connected EasyTier and Tailscale networks
-	// (Refresh: true triggers an immediate bounded hub sweep if not yet cached):
-	targetID, err := nodeid.Parse("e4a9 1c08 7b3d 2f10")
-	if err != nil {
-		return err
-	}
-	peers, err := client.Resolve(ctx, bridge.ResolveQuery{
-		NodeID:  targetID,
-		Service: "companion-rpc",
-		Refresh: true,
-	})
-	if err == nil && len(peers) > 0 {
-		_ = peers[0].ScopedDomain // e.g. "desktop.office.mygo.internal"
-	}
-
-	// Subscribe to coalesced status & peer updates:
-	return client.Watch(ctx, func(ev bridge.WatchEvent) {
-		_ = ev.Status
-	})
+	mgr.Start(ctx)
+	return mgr
 }
 
-func handleInboundPeer(c net.Conn) {
-	defer c.Close()
-	_, _ = io.Copy(io.Discard, c)
+// Run from the session owner for the duration of an active transfer.
+func Transfer(mgr *bridge.Manager, send func() error) error {
+	release := mgr.AcquireActivity("transfer")
+	defer release()
+	return send()
 }
 ```
 
@@ -187,7 +125,7 @@ func handleInboundPeer(c net.Conn) {
 
 对等 MyGo 应用支持在应用内配置免权限 `no_tun` EasyTier 网络，以便在未安装 `Easytier-MyGo` 的机器上开箱即用。而当同一台设备上已运行 `Easytier-MyGo` 并连接了相同网络时，若两个进程同时对同一张网格建网，会白白浪费内存、电量与 NAT 端口。
 
-- **零密钥泄露的同网匹配**：`Easytier-MyGo` 在 `bridge.NetworkStatus.PublicNetID` 中公布不可逆摘要 `netkey.EasyTierKey(name, secret).PublicID()`。应用侧 `arbitrator.Arbitrator` 对自身配置计算相同的 `PublicID()`，一旦命中在线助手网络即返回 `arbitrator.DelegatedToHub` 自动停用应用自带引擎；当助手断开该网或退出时，经 3 秒防抖（`arbitrator.DefaultDisconnectDebounce`）后返回 `arbitrator.RunStandalone` 由应用内置引擎平滑接管。
+- **网络匹配**。将 `netkey.EasyTierKey(name, secret).PublicID()` 与已连接网络的 `NetworkStatus.PublicNetID` 比对。仅凭 `HubMatched` 不能决定托管。匹配网络仍连接但失去必需的入站能力时，立即选择 `RunStandalone`。托管后失去匹配则按 `DefaultDisconnectDebounce` 防抖（3 秒）。
 - **按需下载并共享官方 EasyTier 内核（`etcores`）**：桌面端对等应用**仅**在至少存在一个 `RunStandalone` 网络时才调用 `etcores.EnsureInstalled`（纯客户端应用绝不调用）。`etcores` 优先复用用户级共享目录 `etcores.SharedDir()` 中已校验的内核；仅在缺失时才从 GitHub Releases 按需拉取锁定的 `v2.7.2` 官方压缩包，严格核对 SHA-256 摘要后通过 `MyGo-Helper/fsutil` 原子写入 `easytier-core` 与 `easytier-cli`，使同一台电脑上的多款 MyGo 应用共享同一份官方内核，避免重复下载多份二进制。
 
 ```go
@@ -213,7 +151,7 @@ func ReconcileStandaloneMesh(
 	needStandaloneCore := false
 	for _, ev := range evals {
 		if ev.Decision == arbitrator.DelegatedToHub {
-			// Stop local no_tun EasyTier instance for ev.NetworkID (unless ev.LegacyBroadcastActive is true)
+			// Stop the local instance for ev.NetworkID.
 			continue
 		}
 		needStandaloneCore = true
@@ -242,7 +180,7 @@ func ReconcileStandaloneMesh(
 所有 MyGo 应用（无论是对等应用还是纯客户端应用）统一通过 `netaddr`、`endpoints` 与 `dialer` 发现和拨号对端地址：
 
 1. **净化本机与对端候选地址（`netaddr`）**：
-   - `netaddr.DetectLocalEndpoints` + `netaddr.MergeBridgeStatus` 自动汇总真实局域网、`.local` mDNS、自建组网与 App 组网助手地址（需要时自动探测 `bridge.Status` 并直查 EasyTier MyGo 统一 DNS `100.100.100.53:53` / `127.0.0.153:53` / `hubStatus.DNSAddr`），同时硬编码剔除各类代理 TUN 网卡（Clash、Mihomo、Sing-box、Surge、Hiddify、V2Ray、Xray、Karing、FlClash）、移动蜂窝运营商 CGNAT 网卡（`rmnet`、`ccmni`、`pdp_ip`、`clat`、`wwan`）、`198.18.0.0/15` Fake-IP、链路本地地址（`169.254.0.0/16`、`fe80::/10`）、Docker/WSL/Hyper-V/VM/Waydroid/伪隧道网桥、EasyTier MyGo 融合与 DNS 占位哨兵地址（`100.100.100.1`、`100.100.100.2`、`100.100.100.53`、`100.100.100.100`、`100.100.100.101`、`fd4d:7947:6f00::/48`、`169.254.53.53`、`127.0.0.153`），以及裸覆盖网 DNS 区域后缀（`et.net`、`ts.net`、`<tailnet>.ts.net`、`mygo.internal`）。
+   - `netaddr.DetectLocalEndpoints` 接收当前助手状态或 nil，只投影可用端点，排除代理、蜂窝网、虚拟桥、Fake-IP 和内部服务地址。链路变化时调用 `InvalidateLocalCache`。显式诊断才使用 `ProbeLocalEndpoints`，它在未提供状态时可主动连接助手，还可能调用系统解析与命令行工具。挂起或禁用助手时不要调用。
    - `netaddr.FilterRemoteEndpoints` 严格清洗对端上报的地址列表，除非已通过密码学验签确认对端就是本机自身（`AllowLoopback: true`），否则**绝不**采纳 `127.0.0.1` 或 `::1`，彻底杜绝用户态 `no_tun` 引擎将远端连接改写为回环来源地址所引发的自连死锁陷阱。
    - 在 Android 11+（`targetSdk 36`）上，通过 `netaddr.RegisterInterfaceProvider` + `androidbridge.ToInterfaceSnapshots` 注入 `ConnectivityManager` 链路快照，绕过系统对普通应用直接读取 `NETLINK_ROUTE` 套接字的权限封锁。
 2. **三层地址分级与并行窗口竞速（`endpoints`）**：
@@ -251,8 +189,8 @@ func ReconcileStandaloneMesh(
    - **第三层（`endpoints.TierAuto`）**：由 `bridge.Resolve` 返回的组网虚拟 IP 与 `<host>.<net>.mygo.internal` 作用域域名、自建 EasyTier 虚拟 IP、系统外部 Tailscale/EasyTier MagicDNS 域名（`*.ts.net`、`*.et.net`），以及经反向核验的局域网与 `.local` 地址。
    - `endpoints.ProbeParallel` 并行探测所有候选地址，跨层提供 `1500 ms` 优先保护窗口，同层内提供 `150 ms` 择优保护窗口。
 3. **防 Fake-IP 污染与透明 SOCKS5 穿透拨号（`dialer`）**：
-   - 当系统 DNS 被代理劫持返回 `198.18.0.0/15` Fake-IP 时，`dialer.Dialer` 立即拦截（`dialer.ErrFakeIPBlocked`），避免连入本地代理劫持器触发错误的 TLS 证书校验失败与节点永久隔离，并自动直连 `bridge.Status.DNSAddr`、`100.100.100.100:53`（`*.ts.net`）或 `100.100.100.101:53`（`*.et.net`）查询真实虚拟 IP。
-   - 当 App 组网助手运行在用户态数据面（`DataplaneUserspaceSOCKS5` 或 `DataplaneAndroidUserspace`，或 Android 分应用 VPN 将当前应用排除在外导致 `!st.CallerRouted`）时，`dialer.Dialer` 自动将 TCP（`DialContext`）与 UDP（`DialUDP`，支撑 QUIC/KCP 音视频串流与远程桌面）透明封装至 `client.OpenSOCKS5` 通道。
+   - 将用户手填或自动发现的域名原样交给 `DialContext` 或 `DialUDP`，避免通过系统预解析，包括调用 `net.ResolveUDPAddr`。直连组网域名使用 `HubDNSAddr`（或桥接发现的 `Status.DNSAddr`）。没有助手 DNS 时，`*.ts.net` 使用 `TailscaleDNSAddr`，`*.et.net` 使用 `EasyTierDNSAddr`，`*.mygo.internal` 返回错误。专用解析器缺失、查询失败或没有可用结果时均禁止回退到系统 DNS。仅直连普通域名使用 `SystemLookupIP`。
+   - 有代理入口时，`ForceProxy` 优先于 `ShouldProxy`，后者替换默认的组网域后缀和 CGNAT 匹配规则。显式配置代理入口并指定任一策略会跳过桥接发现，直连路径需显式提供 DNS。必须走代理的路径应设置 `ForceProxy`，缺少入口时返回 `ErrNoProxy`。SOCKS5 远端解析 TCP 和 UDP 域名。将 `DialUDP` 返回的 `net.Addr` 原样传给 `WriteTo`。下例假定网络唯一且归属明确。多网时应在拨号前对每个候选调用 `ProxyScope`。
 
 ```go
 package netsetup
@@ -274,11 +212,7 @@ func DialBestPeerEndpoint(
 	manualAddrs []string,
 	remoteAddrs []netaddr.Endpoint,
 ) (endpoints.Candidate, error) {
-	// Configure an overlay-aware dialer that automatically uses bridge.proxy.socks5
-	// whenever the assistant runs in No-privileges or Android non-VPN userspace mode.
-	useBridgeProxy := st != nil && (st.Dataplane == bridge.DataplaneUserspaceSOCKS5 ||
-		st.Dataplane == bridge.DataplaneAndroidUserspace ||
-		(st.Dataplane == bridge.DataplaneAndroidVPN && !st.CallerRouted))
+	useBridgeProxy := st != nil && dialer.RequiresProxy(*st)
 
 	var hubDNS string
 	if st != nil {
@@ -326,3 +260,25 @@ func DialBestPeerEndpoint(
 | **内置 EasyTier 组网** *（仅对等应用）* | 应用内配置的 `no_tun` EasyTier 网络列表；当 `arbitrator` 判定为 `DelegatedToHub` 时自动标注 `已由 EasyTier MyGo 组网助手托管（免重复建网）`。纯客户端应用省略此区块。 |
 | **本机可达与对外公布地址** | 以只读标签展示经 `netaddr` 剔除代理 TUN 后的有效局域网、`.local`、`.ts.net`、`.et.net` 与 `.mygo.internal` 地址，并提供可选的**对外公布地址（第二层 Tier 2）**输入框供配置公网 DDNS / 端口映射。 |
 | **对端三层地址详情** | 按已配对设备分别展示第一层（本机手动覆盖）、第二层（对端公布地址）与第三层（组网助手 / 自建组网 / 局域网自动发现）候选端点、实时 RTT 延迟及当前生效标记。 |
+
+## 生命周期与路径归属
+
+`ReadLocalEndpoints` 单独返回枚举错误。成功取得的空快照会撤回旧集合。暂时失败时可保留上次观察结果，但已退役的网络和监听器除外。`peerdisc.Snapshot` 只在 `ValidUntil` 之前有效，到期后按需重建被动视图。
+
+将所选本地网络的 `NetworkStatus.ID`、当前状态和对端路径传给 `bridge.ProxyScope`。范围非空时必须调用 `OpenSOCKS5ForNetwork`，确认回显的网络 ID 完全一致后才能发送目标。逐网检查 `ScopedSOCKS5`。仅在调用成功且范围为空时允许使用旧版 `OpenSOCKS5`。范围判定出错、回显缺失或不匹配时拒绝该路径，禁止改用无范围代理或直连。路由变化时调用 `Dialer.InvalidateStatus`，并重新创建保存了旧解析器或代理入口的配置。
+
+通过 `DiscoveredEndpoint.Meta` 读取特定地址和端口的注册信息。同一设备可运行同名服务的多个实例，认证时应保持网络、地址、端口和身份依据的对应关系。显式诊断时，`etcores.AcquireCachedCLI` 校验本地 CLI 摘要并持有租约直至释放。它会跳过缺少 CLI 摘要的旧清单，且不会下载核心。外部 EasyTier CLI 缺失、执行失败或输出不可用时，诊断可尝试已校验的缓存副本。每次尝试最多 550 毫秒，且受调用方总期限约束。失败结果缓存 30 秒，网络失效时提前清除。
+
+每个应用身份使用一个 `orchestrator.Manager`。调用 `Apply` 时提交严格递增版本的完整快照，仅有效配置变化时调整 `Intent.Config`。向原生层原样传递仲裁结果，包括断线防抖期间的暂停决策。需要入站服务时设置 `NetworkConfig.RequireInboundTCP`，避免委托给仅支持出站的连接。`UpdatePaths` 独立更新 DNS 与路由版本，无需重启实例。
+
+使用 `ListenStoredTCP` 持有真实监听器，在就绪后保存端口，成功后才注册。结果包含套接字时使用 `ProbeParallelWithPolicy` 并提供 `Discard`。默认最多并行两次尝试，每批最多 32 个候选。建连失败后传入失败端点，调用一次 `ResolveAfterFailure`。发现之后仍需业务认证。`Verified` 代表服务探针成功，`Evidence` 区分线索、网络证明、服务探测与业务认证。
+
+用 `SplitPeerPaths` 保留 `PeerRecord.Paths` 各路径自己的服务。禁止跨路径借用端口或按位置拼接旧版数组。完整空快照撤回全部对端，重连后修订号重新计数。设置 `RequireInboundTCP` 时，已连接且 `CapabilitiesKnown` 为真的网络必须在仲裁视图中具有 `InboundTCP` 能力。能力未知时，也可通过调用方已获路由或 `SupportsInboundTCP` 判定入站支持。
+
+对于能接收 IPv4 回环流量的监听器，先核对 `ManagerSnapshot.RegisteredServicePort` 是否等于当前非零监听端口，再将原始状态和当前监听端口传给 `bridge.WithLoopbackTCP`。只有在线、提供逐网代理且 `loopback_tcp_ports` 精确包含该端口的网络才符合条件。监听器或网络变化后须丢弃派生视图。系统路由、虚拟接收能力和原始快照均保持不变。
+
+`SetEnabled(false)` 异步清理资源，之后仍可重新启用。永久关闭时，在回调内调用 `RequestClose`，仅由外部所有者调用 `WaitClosed`。后者等待工作协程、通知和一次性 `OnClose` 回调完成，父上下文取消触发的关闭也遵循此约定。
+
+禁用助手时设置 `Input.DisableBridge`，只读时用 `PassiveOnly`。定向解析仅在 `AllowProbeSweep` 开启时探测未知身份设备。更换网络或服务时清除引擎缓存，空闲挂起用 `SetSuspended` 取消旧工作。空上下文不能发起主动发现。`AcquireInstalled` 持有跨进程租约，核心与 CLI 退出后再释放。缓存按标签、平台和内容分代存放，使用中移除返回 `ErrInUse`。仅覆盖网变化时，使用 `Engine.InvalidateOverlay` 保留独立的 LAN 租期。物理链路改变时使用 `Engine.InvalidateCache`。
+
+通过 `androidbridge.KotlinSources(namespace, identityOnly)` 离线导出 Android 源码，CI 按固定模块版本逐字节比对。宿主管理 Manifest 注入、包变化通知以及已交付描述符的关闭。自有桥服务的宿主使用 `identityOnly`。发布版对照官方集合核验全部活动签名，调试版还可接受完全一致的签名集合。

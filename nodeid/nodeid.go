@@ -11,6 +11,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 )
 
@@ -146,8 +147,8 @@ func FormatHex(raw string) string {
 // OS fingerprint components using HMAC-SHA256("mygo/node-id/v1", platform + "\x00" + parts...).
 // Inputs: platform (e.g. "windows", "linux", "darwin", "android") and raw OS fingerprint parts.
 // Returns: a non-zero NodeID, or the zero NodeID when platform or all parts are empty.
-// Notes: Blank parts are omitted so optional secondary anchors (e.g. boot volume serial)
-// degrade cleanly to the primary anchor without introducing trailing NUL bytes.
+// Notes: Blank parts are omitted for v1 compatibility. Installation readers must
+// validate all required components before calling Derive.
 func Derive(platform string, parts ...string) NodeID {
 	plat := strings.ToLower(strings.TrimSpace(platform))
 	if plat == "" {
@@ -263,10 +264,31 @@ func ParseTarget(raw string) (Target, error) {
 
 var (
 	localMu         sync.Mutex
-	cachedLocalID   NodeID
-	hasCachedLocal  bool
+	currentRead     *identityRead
 	androidProvider func() (NodeID, error)
 )
+
+// identityRead shares a single calculation within a provider generation.
+type identityRead struct {
+	done  chan struct{}
+	id    NodeID
+	err   error
+	retry time.Time
+}
+
+// volumeIdentity requires both v1 components so that transient permission or tool
+// failures cannot silently mint a different identity for the same installation.
+func volumeIdentity(platform, device, volume string) (NodeID, error) {
+	if strings.TrimSpace(device) == "" || strings.TrimSpace(volume) == "" {
+		return NodeID{}, ErrUnavailable
+	}
+	return Derive(platform, device, volume), nil
+}
+
+// validMachineID accepts the standard 128-bit machine-id format and rejects placeholders.
+func validMachineID(s string) bool {
+	return len(s) == 32 && isAllASCIIHex(s) && strings.Trim(s, "0") != ""
+}
 
 // RegisterAndroidProvider installs the Android consensus provider invoked by
 // LocalNodeID on Android builds. Passing nil clears the provider.
@@ -274,8 +296,7 @@ var (
 func RegisterAndroidProvider(fn func() (NodeID, error)) {
 	localMu.Lock()
 	androidProvider = fn
-	cachedLocalID = NodeID{}
-	hasCachedLocal = false
+	currentRead = nil
 	localMu.Unlock()
 }
 
@@ -284,35 +305,51 @@ func RegisterAndroidProvider(fn func() (NodeID, error)) {
 // across User vs Helper privileges, changing only when the OS is reinstalled.
 // Returns: the machine's non-zero NodeID, or ErrUnavailable if platform identity cannot be read.
 func LocalNodeID() (NodeID, error) {
-	localMu.Lock()
-	if hasCachedLocal && !cachedLocalID.IsZero() {
-		id := cachedLocalID
+	return readLocalID(computeLocalNodeID)
+}
+
+// readLocalID never holds the registration lock across platform I/O. A replacement
+// invalidates both the result and any computation in progress.
+func readLocalID(compute func(func() (NodeID, error)) (NodeID, error)) (NodeID, error) {
+	for {
+		localMu.Lock()
+		r := currentRead
+		if r == nil {
+			r = &identityRead{done: make(chan struct{})}
+			currentRead = r
+			provider := androidProvider
+			localMu.Unlock()
+			r.id, r.err = compute(provider)
+			if r.err != nil {
+				r.id = NodeID{}
+			} else if r.id.IsZero() {
+				r.err = ErrUnavailable
+			}
+			if r.err != nil {
+				r.retry = time.Now().Add(time.Second)
+			}
+			close(r.done)
+		} else {
+			localMu.Unlock()
+			<-r.done
+		}
+		localMu.Lock()
+		valid := currentRead == r
+		if valid && r.err != nil && !time.Now().Before(r.retry) {
+			currentRead = nil
+			valid = false
+		}
 		localMu.Unlock()
-		return id, nil
+		if valid {
+			return r.id, r.err
+		}
 	}
-	prov := androidProvider
-	localMu.Unlock()
-
-	id, err := computeLocalNodeID(prov)
-	if err != nil {
-		return NodeID{}, err
-	}
-	if id.IsZero() {
-		return NodeID{}, ErrUnavailable
-	}
-
-	localMu.Lock()
-	cachedLocalID = id
-	hasCachedLocal = true
-	localMu.Unlock()
-	return id, nil
 }
 
 // resetLocalCache clears the cached local NodeID for deterministic unit tests.
 func resetLocalCache() {
 	localMu.Lock()
-	cachedLocalID = NodeID{}
-	hasCachedLocal = false
+	currentRead = nil
 	localMu.Unlock()
 }
 

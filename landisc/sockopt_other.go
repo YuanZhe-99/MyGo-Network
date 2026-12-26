@@ -10,6 +10,9 @@ import (
 
 var errUnsupportedPlatform = errors.New("landisc: multicast socket options unsupported on this platform")
 
+// setupIPv6 rejects unsupported multicast operations.
+func setupIPv6(uintptr, [16]byte, int, bool) error { return errUnsupportedPlatform }
+
 func reuseControl(_, _ string, _ syscall.RawConn) error {
 	return nil
 }

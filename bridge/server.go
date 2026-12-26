@@ -204,12 +204,12 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn, caller Caller) {
 		}
 	}()
 
-	reader := bufio.NewReaderSize(conn, maxRequestBytes)
+	reader := bufio.NewReader(conn)
 	for {
 		if connCtx.Err() != nil {
 			return
 		}
-		line, err := reader.ReadSlice('\n')
+		line, err := readLine(reader)
 		if errors.Is(err, bufio.ErrBufferFull) {
 			_ = writeResponse(conn, Response{
 				OK:    false,
@@ -251,15 +251,37 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn, caller Caller) {
 
 		// Handle streaming / hijacked operations that consume the remainder of conn.
 		switch req.Op {
-		case OpWatch:
-			s.serveWatch(connCtx, conn, reader, caller)
+		case OpWatch, OpWatchCapabilities:
+			s.serveWatch(connCtx, conn, reader, caller, req)
 			return
 		case OpProxySOCKS5:
-			if err := writeResponse(conn, Response{OK: true}); err != nil {
+			serve := func(c net.Conn) error { return s.handler.HandleSOCKS5(connCtx, caller, c) }
+			if req.Forward != nil {
+				if !validProxyScope(*req.Forward) {
+					_ = writeResponse(conn, Response{Code: CodeInvalid, Error: "invalid proxy network"})
+					return
+				}
+				h, ok := s.handler.(ScopedSOCKS5Handler)
+				if !ok {
+					_ = writeResponse(conn, Response{Code: CodeUnsupported, Error: "scoped proxy unavailable"})
+					return
+				}
+				prepared, err := h.PrepareSOCKS5(connCtx, caller, req.Forward.NetworkID)
+				if err != nil {
+					_ = writeResponse(conn, errorResponse(err))
+					return
+				}
+				if prepared == nil {
+					_ = writeResponse(conn, Response{Code: CodeUnsupported, Error: "network unavailable"})
+					return
+				}
+				serve = prepared
+			}
+			if err := writeResponse(conn, Response{OK: true, Forward: req.Forward}); err != nil {
 				return
 			}
 			_ = conn.SetDeadline(time.Time{})
-			_ = s.handler.HandleSOCKS5(connCtx, caller, newBufferedConn(conn, reader))
+			_ = serve(newBufferedConn(conn, reader))
 			return
 		case OpListenAccept:
 			if err := ValidateListenRequest(req.Listen); err != nil {
@@ -311,6 +333,7 @@ func (s *Server) dispatchControl(ctx context.Context, caller Caller, connID stri
 		if st.NodeIDFormatted == "" && !st.NodeID.IsZero() {
 			st.NodeIDFormatted = st.NodeID.Format()
 		}
+		s.advertiseCapabilities(&st)
 		return Response{OK: true, Status: &st}
 
 	case OpPeers:
@@ -386,8 +409,21 @@ func (s *Server) dispatchControl(ctx context.Context, caller Caller, connID stri
 	}
 }
 
+// CapabilityWatcher optionally supplies initial status and routing changes without peer scans.
+type CapabilityWatcher interface {
+	WatchCapabilities(context.Context, Caller, func(Status) error) error
+}
+
+// advertiseCapabilities announces optional subscriptions implemented by this handler.
+func (s *Server) advertiseCapabilities(st *Status) {
+	if _, ok := s.handler.(CapabilityWatcher); ok && !hasCapability(*st, CapabilityWatchCapabilities) {
+		st.Capabilities = append(st.Capabilities[:len(st.Capabilities):len(st.Capabilities)], CapabilityWatchCapabilities)
+	}
+}
+
 // serveWatch runs a server-push event stream until the client disconnects or ctx ends.
-func (s *Server) serveWatch(ctx context.Context, conn net.Conn, reader *bufio.Reader, caller Caller) {
+func (s *Server) serveWatch(ctx context.Context, conn net.Conn, reader *bufio.Reader, caller Caller, req Request) {
+	var revision uint64
 	watchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -403,6 +439,9 @@ func (s *Server) serveWatch(ctx context.Context, conn net.Conn, reader *bufio.Re
 			return watchCtx.Err()
 		}
 		if ev.Status != nil {
+			cp := *ev.Status
+			ev.Status = &cp
+			s.advertiseCapabilities(ev.Status)
 			if ev.Status.Protocol == "" {
 				ev.Status.Protocol = Protocol
 			}
@@ -410,14 +449,67 @@ func (s *Server) serveWatch(ctx context.Context, conn net.Conn, reader *bufio.Re
 				ev.Status.NodeIDFormatted = ev.Status.NodeID.Format()
 			}
 		}
-		normalizePeerRecords(ev.Peers)
+		if ev.Revision != 0 && !ev.Full && ev.Peers != nil {
+			return errors.ErrUnsupported
+		}
+		normalizeWatchPeers(&ev)
+		if req.WatchSnapshots {
+			revision++
+			ev.Revision = revision
+			ev.Full = ev.Peers != nil
+		} else {
+			ev.Revision = 0
+			ev.Full = false
+		}
+		if len(ev.Peers) > 0 {
+			ev.Peers = append([]PeerRecord(nil), ev.Peers...)
+			normalizePeerRecords(ev.Peers)
+		}
 		if err := writeResponse(conn, Response{OK: true, Event: &ev}); err != nil {
 			cancel()
 			return err
 		}
 		return nil
 	}
-	_ = s.handler.Watch(watchCtx, caller, send)
+	var err error
+	if req.Op == OpWatchCapabilities {
+		if cw, ok := s.handler.(CapabilityWatcher); ok {
+			err = cw.WatchCapabilities(watchCtx, caller, func(st Status) error { st.ConnectedApps = nil; return send(WatchEvent{Kind: "status", Status: &st}) })
+		} else {
+			err = errors.ErrUnsupported
+		}
+	} else {
+		err = s.handler.Watch(watchCtx, caller, send)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if err != nil && watchCtx.Err() == nil && !errors.Is(err, io.EOF) {
+		_ = writeResponse(conn, errorResponse(err))
+	}
+}
+
+// readLine grows only for fragmented NDJSON and counts the newline against the limit.
+func readLine(r *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		if len(line)+len(part) > maxRequestBytes {
+			return nil, bufio.ErrBufferFull
+		}
+		if err == nil && line == nil {
+			return part, nil
+		}
+		if err != nil && err != bufio.ErrBufferFull {
+			return nil, err
+		}
+		line = append(line, part...)
+		if err == nil {
+			return line, nil
+		}
+		if len(line) == maxRequestBytes {
+			return nil, bufio.ErrBufferFull
+		}
+	}
 }
 
 // WriteForwardAck writes the NDJSON success header announcing an accepted inbound
@@ -425,6 +517,9 @@ func (s *Server) serveWatch(ctx context.Context, conn net.Conn, reader *bufio.Re
 func WriteForwardAck(conn net.Conn, hdr ForwardHeader) error {
 	if err := ValidateForwardHeader(&hdr); err != nil {
 		return err
+	}
+	if hdr.Proto != "tcp" {
+		return fmt.Errorf("%w: inbound streams require TCP", ErrInvalidRequest)
 	}
 	return writeResponse(conn, Response{OK: true, Forward: &hdr})
 }

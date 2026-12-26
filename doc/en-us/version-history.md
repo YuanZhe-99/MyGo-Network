@@ -1,5 +1,12 @@
 # Version history
 
+## 0.3.0 (2026-12-26)
+
+- Added `orchestrator` for network ownership, generation changes, active streams and shutdown. The bridge now carries per-network paths, scoped SOCKS5 receipts, passive capability updates and port-specific evidence for native loopback delivery.
+- Separated passive endpoint reads from diagnostics and name recovery. Concurrent resolution shares bounded work and retains system slots until the underlying calls return. Discovery handles explicit withdrawals, overlay changes and dual-stack LAN records.
+- Preserved complete v1 device identifiers and rejected incomplete installation fingerprints. Android hosts can export the Kotlin sources directly. Binding checks current signers and installation ownership before and after connecting. Canceled requests release late descriptors.
+- Updated MyGo-Helper to `v0.1.2`. Checked Go `1.27.5`, `golang.org/x/sys` `v0.51.0` and EasyTier `v2.7.2`, unchanged.
+
 ## 0.2.1 (2026-12-25)
 
 - **Zero-custom-port LAN mDNS / DNS-SD service discovery (`landisc`, `netaddr`)**: added the new `landisc` package implementing standard RFC 6762 / RFC 6763 `_mygo._tcp.local.` discovery over shared `SO_REUSEADDR` / `SO_REUSEPORT` `224.0.0.251:5353` UDP sockets (coexisting cleanly across multiple MyGo apps and OS mDNS daemons on Windows, macOS, Linux, and Android without occupying any custom UDP broadcast port), self-contained zero-external-dep DNS wire encoding/decoding (`PTR`, `SRV`, `TXT`, `A` with RFC 1035 compression pointer and bounded metadata sanitization: `v=1`, `svc`, `app`, `nid`, `name`, `plat`, and up to 6 `meta.<k>=<v>` entries <= 96 bytes), proxy-clean LAN interface filtering via `netaddr` (`InterfaceSnapshots`, `IsOverlayOrTUNInterface`, rejecting proxy TUNs, Fake-IPs `198.18.0.0/15`, CGNAT/Tailscale `100.64.0.0/10`, Fusion sentinels, link-local, Hyper-V/WSL/Docker/VMware bridges, and cellular adapters), dual unicast + multicast replies with subnet-preferred `A`/`raddr.IP` selection, strict zero-polling lifecycle (passive `:5353` socket open solely while advertising with `TTL=0` goodbye + full socket teardown on `StopResponder` / `SetSuspended(true)` / `Close`), and bounded ephemeral `:0` on-demand `Query` / `QueryWithOptions` (`450ms` default window, `120s` TTL cache).

@@ -46,7 +46,7 @@ It gives MyGo desktop and mobile applications a single deterministic `4x4` **Nod
 Add `MyGo-Network` to your Go module (requires **Go 1.27.5+**):
 
 ```sh
-go get github.com/YuanZhe-99/MyGo-Network@v0.2.1
+go get github.com/YuanZhe-99/MyGo-Network@v0.3.0
 ```
 
 Compute this device's `4x4` `NodeID`, attach to an active App Network Assistant if installed, and dial an overlay or direct endpoint safely:

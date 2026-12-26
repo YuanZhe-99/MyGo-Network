@@ -75,6 +75,9 @@ func newManagerTestHub(dp bridge.Dataplane) *managerTestHub {
 			data string
 		}, 4),
 	}
+	if dp == bridge.DataplaneAndroidVPN || dp == bridge.DataplaneAndroidUserspace {
+		h.capabilities = []string{bridge.CapabilityListenTCP}
+	}
 	h.available.Store(true)
 	return h
 }

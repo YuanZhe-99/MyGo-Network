@@ -6,7 +6,7 @@
 
 | 模块路径 | 版本 | 许可证 | 在 `MyGo-Network` 中的用途 |
 |---|---|---|---|
-| `github.com/YuanZhe-99/MyGo-Helper` | `v0.1.0` | MIT | `fsutil`（基于 `os.Root` 的原子文件写入与有界常规文件读取）及 `localipc`（`AF_UNIX` 对端凭据核验与 Windows DACL/令牌完整性检查） |
+| `github.com/YuanZhe-99/MyGo-Helper` | `v0.1.2` | MIT | `fsutil`（基于 `os.Root` 的原子文件写入与有界常规文件读取）及 `localipc`（`AF_UNIX` 对端凭据核验与 Windows DACL/令牌完整性检查） |
 | `golang.org/x/sys` | `v0.51.0` | BSD-3-Clause | Windows 注册表与启动卷序列号查询（`nodeid`）及各平台底层套接字/进程系统调用 |
 | Go 标准库 | `1.27.5` | BSD-3-Clause | 密码学哈希（`crypto/hmac`、`crypto/sha256`）、网络传输、JSON IPC 与压缩包解析 |
 

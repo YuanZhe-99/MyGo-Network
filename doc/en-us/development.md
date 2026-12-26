@@ -7,6 +7,8 @@
 
 ## Local verification gate
 
+The Android instrumentation project in `androidbridge/instrumentation` uses the production templates directly. Run `gradle connectedDebugAndroidTest` there with an attached device or emulator. CI runs `BridgeRegressionTest` on API 35 and requires a passing result for every declared test. A private debug service in a second process exercises Binder and socketpair descriptor delivery. Controlled callbacks cover deadline and package changes. The Go template checks cover export consistency separately.
+
 Run the full verification suite from the repository root with `GOWORK=off` before committing or tagging:
 
 ```sh

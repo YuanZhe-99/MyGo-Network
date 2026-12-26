@@ -1,5 +1,12 @@
 # 版本历史
 
+## 0.3.0（2026-12-26）
+
+- 新增 `orchestrator`，管理网络归属、实例换代、活动流和停机。桥接协议支持逐网路径、指定网络的 SOCKS5 回执、被动能力更新和按端口提供原生回环转交证据。
+- 分离被动端点读取、诊断与名称恢复。并发解析共享有界任务，系统调用返回后才释放槽位。发现层处理显式撤回、覆盖网变化和双栈局域网记录。
+- 保留完整的 v1 设备标识，拒绝使用不完整的安装指纹。Android 宿主可直接导出 Kotlin 源码。绑定前后复核当前签名与安装归属，请求取消后回收迟到的文件描述符。
+- MyGo-Helper 升至 `v0.1.2`。已核对 Go `1.27.5`、`golang.org/x/sys` `v0.51.0` 和 EasyTier `v2.7.2`，版本未变。
+
 ## 0.2.1（2026-12-25）
 
 - **零自定义端口局域网 mDNS / DNS-SD 服务发现（`landisc`、`netaddr`）**：新增 `landisc` 包，基于共享 `SO_REUSEADDR` / `SO_REUSEPORT` `224.0.0.251:5353` UDP 套接字实现标准 RFC 6762 / RFC 6763 `_mygo._tcp.local.` 服务发现（在 Windows、macOS、Linux 与 Android 上与多款 MyGo 应用及系统 mDNS 服务和平共存，彻底消除自定义 UDP 广播端口占用）；内置零外部依赖的 DNS 报文编解码器（支持 `PTR`、`SRV`、`TXT`、`A`、RFC 1035 名称压缩指针解码及严格元数据清洗：`v=1`、`svc`、`app`、`nid`、`name`、`plat` 与最多 6 条 `<= 96` 字节的 `meta.<k>=<v>`）；通过 `netaddr`（`InterfaceSnapshots`、`IsOverlayOrTUNInterface`）仅在有效物理/局域网 IPv4 网卡上加入组播与应答（剔除代理 TUN、Fake-IP `198.18.0.0/15`、CGNAT/Tailscale `100.64.0.0/10`、融合哨兵、链路本地、Hyper-V/WSL/Docker/VMware 虚拟网桥与蜂窝网卡）；采用单播 + 组播双重应答与按 `raddr.IP` 网段择优的 `A` 记录选择；严格执行零轮询低功耗生命周期（仅广播活跃期打开被动 `:5353` 套接字，`StopResponder` / `SetSuspended(true)` / `Close` 时发送一次性 `TTL=0` 离线告别报文并彻底关闭套接字，按需查询通过临时 `:0` 套接字在默认 `450ms` 窗口内完成并更新 `120s` TTL 缓存）。

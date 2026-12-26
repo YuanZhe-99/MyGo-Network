@@ -2,9 +2,9 @@ package bridge
 
 import (
 	"context"
-	"errors"
 	"net"
-	"sort"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -100,23 +100,26 @@ type ManagerConfig struct {
 	// hub-disconnect debounce (default 3s, matching arbitrator.DefaultDisconnectDebounce).
 	ArbitrateDebounce time.Duration
 
-	// ListenFilter decides whether Manager should maintain Client.ListenInbound for the
-	// registered Service on a given hub Status. Defaults to DataplaneNeedsInboundForward.
+	// ListenFilter may further restrict negotiated TCP inbound forwarding.
 	ListenFilter func(Status) bool
-	// OnInbound handles accepted inbound virtual streams when ListenInbound is active.
+	// OnInbound takes ownership of each admitted stream, including its eventual Close.
 	OnInbound func(net.Conn)
 
 	// Arbitrate is an optional callback (such as arbitrator.Arbitrator.ManagerHook) invoked
-	// on every hub Status update, disconnect, suspend, or TriggerArbitrate call. Returning
+	// on effective network changes, disconnect, suspend, or TriggerArbitrate. Returning
 	// true indicates a pending disconnect debounce and arms one bounded re-evaluation timer.
 	Arbitrate func(hub *Status) (debouncePending bool)
-	// OnUpdate is invoked outside internal locks whenever Manager state, Status, or Peers change.
+	// OnUpdate is invoked outside internal locks when lifecycle, routing, peers or resource state changes.
 	OnUpdate func(ManagerSnapshot)
 	// OnIdleSuspend is invoked outside internal locks after all bridge sockets/sessions have
 	// been torn down on full idle suspend (for example, calling MyGoBridgeClient.close() on Android).
 	OnIdleSuspend func()
 	// OnWake is invoked outside internal locks when Manager resumes from full suspended state.
 	OnWake func()
+	// OnClose runs once after terminal teardown, including parent cancellation.
+	// On Android wire androidbridge.IdleSuspendHook() here to unbind the native
+	// connection. Keep any resumable core suspension logic in OnIdleSuspend only.
+	OnClose func()
 }
 
 // ManagerSnapshot is an immutable point-in-time view of a Manager's state.
@@ -132,11 +135,22 @@ type ManagerSnapshot struct {
 	LeaseReasons      []string         `json:"lease_reasons,omitempty"`
 	LeaseHeldOnHub    bool             `json:"lease_held_on_hub"`
 	ServiceRegistered bool             `json:"service_registered"`
-	InboundListening  bool             `json:"inbound_listening"`
-	Status            *Status          `json:"status,omitempty"`
-	Peers             []PeerRecord     `json:"peers,omitempty"`
-	LastError         error            `json:"-"`
-	UpdatedAt         time.Time        `json:"updated_at,omitempty"`
+	// RegisteredServicePort belongs to the acknowledged registration, zero while pending.
+	RegisteredServicePort uint16 `json:"registered_service_port,omitempty"`
+	ServiceDesired        bool   `json:"service_desired"`
+	LeaseDesired          bool   `json:"lease_desired"`
+	InboundDesired        bool   `json:"inbound_desired"`
+	// InboundListening indicates a pending TCP accept. InboundConfirmed requires a successful stream.
+	InboundConfirmed bool         `json:"inbound_confirmed"`
+	ServiceError     error        `json:"-"`
+	LeaseError       error        `json:"-"`
+	InboundError     error        `json:"-"`
+	CapabilityError  error        `json:"-"`
+	InboundListening bool         `json:"inbound_listening"`
+	Status           *Status      `json:"status,omitempty"`
+	Peers            []PeerRecord `json:"peers,omitempty"`
+	LastError        error        `json:"-"`
+	UpdatedAt        time.Time    `json:"updated_at,omitempty"`
 }
 
 // Manager coordinates role-aware, zero-polling App Network Assistant connectivity
@@ -182,32 +196,41 @@ type Manager struct {
 	serviceHeldOnHub bool
 	inboundActive    bool
 
-	epoch            uint64
-	watchEpoch       uint64
-	attemptSeq       uint64
-	sessionCtx       context.Context
-	sessionCancel    context.CancelFunc
-	sessionWG        *sync.WaitGroup
-	watchCancel      context.CancelFunc
-	watchDone        chan struct{}
-	teardownDone     chan struct{}
-	wakeRetryCh      chan struct{}
-	reconcileCh      chan struct{}
-	svcSession       *Session
-	leaseSession     *Session
-	inboundListeners []net.Listener
+	epoch                            uint64
+	watchEpoch                       uint64
+	attemptSeq                       uint64
+	sessionCtx                       context.Context
+	sessionCancel                    context.CancelFunc
+	sessionWG                        *sync.WaitGroup
+	watchCancel                      context.CancelFunc
+	watchDone                        chan struct{}
+	teardownDone                     chan struct{}
+	wakeRetryCh                      chan struct{}
+	reconcileCh                      chan struct{}
+	svcSession                       *Session
+	leaseSession                     *Session
+	inboundDesired, inboundConfirmed bool
+	resources                        [resourceCount]resourceState
+	closedDone                       chan struct{}
+	idleSeq                          uint64
+	peerSeq                          uint64
+	sessionReady                     chan struct{}
+	starting                         bool
+	watchRetrying                    bool
 
 	idleTimer *time.Timer
 	arbTimer  *time.Timer
 
-	parentCtx    context.Context
-	parentStop   func() bool
-	attemptCond  *sync.Cond
-	stateSeq     uint64
-	lastNotified uint64
-	arbSeq       uint64
-	lastArbSeq   uint64
-	notifyActive bool
+	parentCtx     context.Context
+	parentStop    func() bool
+	attemptCond   *sync.Cond
+	stateSeq      uint64
+	lastNotified  uint64
+	arbSeq        uint64
+	lastArbSeq    uint64
+	notifyActive  bool
+	notifyWG      sync.WaitGroup
+	blockingHooks int // callbacks that must return before shutdown can complete
 }
 
 // DataplaneNeedsInboundForward reports whether a hub reporting st requires sibling
@@ -215,7 +238,8 @@ type Manager struct {
 // receiving packets directly on an OS kernel listener.
 // Returns: true for DataplaneAndroidUserspace, Android VPN per-app split-tunnel
 // exclusions (DataplaneAndroidVPN with CallerRouted == false), and desktop
-// DataplaneUserspaceSOCKS5 hubs advertising "listen.accept" or "inbound_forward".
+// DataplaneUserspaceSOCKS5 hubs advertising a forwarding capability. Manager
+// additionally requires CapabilityListenTCP before attempting a TCP accept.
 func DataplaneNeedsInboundForward(st Status) bool {
 	switch st.Dataplane {
 	case DataplaneAndroidUserspace:
@@ -225,7 +249,7 @@ func DataplaneNeedsInboundForward(st Status) bool {
 	case DataplaneUserspaceSOCKS5:
 		for _, capName := range st.Capabilities {
 			switch strings.ToLower(strings.TrimSpace(capName)) {
-			case "listen.accept", "inbound_forward":
+			case CapabilityListenTCP, "listen.accept", "inbound_forward":
 				return true
 			}
 		}
@@ -277,7 +301,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 	appName := strings.TrimSpace(cfg.AppName)
 	var svcCopy *ServiceRegistration
 	if cfg.Service != nil {
-		cp := cloneServiceRegistration(*cfg.Service)
+		cp := normalizedService(*cfg.Service)
 		svcCopy = &cp
 		if appID == "" {
 			appID = cp.AppID
@@ -311,6 +335,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		state:             initialState,
 		service:           svcCopy,
 		activeLeases:      map[uint64]string{},
+		closedDone:        make(chan struct{}),
 		parentCtx:         context.Background(),
 	}
 	m.attemptCond = sync.NewCond(&m.mu)
@@ -343,9 +368,7 @@ func (m *Manager) Start(ctx context.Context) {
 		m.parentStop()
 	}
 	m.parentCtx = ctx
-	m.parentStop = context.AfterFunc(ctx, func() {
-		_ = m.Close()
-	})
+	m.parentStop = context.AfterFunc(ctx, m.RequestClose)
 	if m.enabled {
 		if m.wantsWatchLocked() {
 			m.ensureActiveWatchLocked(true)
@@ -362,18 +385,30 @@ func (m *Manager) Client() *Client {
 	return m.client
 }
 
-// Close permanently stops the Manager, tearing down OpWatch, ServiceRegistration,
-// AcquireLease, and ListenInbound sessions and waiting for all goroutines to exit.
-// Side effects: releases any held hub resources immediately; safe to call multiple times.
+// Close requests shutdown and normally waits for terminal cleanup. While a hook
+// needed by teardown is executing, Close only requests shutdown to allow reentry.
+// External owners requiring a completion barrier should always call WaitClosed.
 func (m *Manager) Close() error {
+	if m.requestClose() {
+		m.WaitClosed()
+	}
+	return nil
+}
+
+// WaitClosed waits for manager workers, notifications and OnClose. Call it only
+// outside hooks. Previously handed-off inbound streams belong to the caller.
+func (m *Manager) WaitClosed() { <-m.closedDone }
+
+// RequestClose initiates idempotent shutdown without waiting for the calling worker.
+func (m *Manager) RequestClose() { m.requestClose() }
+
+// requestClose revokes admission and reports whether waiting is safe at this point.
+func (m *Manager) requestClose() bool {
 	m.mu.Lock()
+	wait := m.blockingHooks == 0
 	if m.closed {
-		done := m.teardownDone
 		m.mu.Unlock()
-		if done != nil {
-			<-done
-		}
-		return nil
+		return wait
 	}
 	m.closed = true
 	m.enabled = false
@@ -385,19 +420,37 @@ func (m *Manager) Close() error {
 	}
 	done := m.beginFullTeardownLocked(ManagerStateDisabled, false)
 	m.attemptCond.Broadcast()
-	m.mu.Unlock()
 
-	if done != nil {
-		<-done
-	}
-	return nil
+	m.mu.Unlock()
+	go func() {
+		if done != nil {
+			<-done
+		}
+		m.notifyWG.Wait()
+		if m.cfg.OnClose != nil {
+			m.mu.Lock()
+			m.runHookLocked(m.cfg.OnClose)
+			m.mu.Unlock()
+		}
+		close(m.closedDone)
+	}()
+	return wait
+}
+
+// runHookLocked admits a hook under mu and runs it unlocked. The owning worker
+// joins teardown, so a reentrant Close must not wait for the hook to return.
+func (m *Manager) runHookLocked(hook func()) {
+	m.blockingHooks++
+	m.mu.Unlock()
+	hook()
+	m.mu.Lock()
+	m.blockingHooks--
 }
 
 // SetEnabled enables or disables App Network Assistant integration.
-// Disabling immediately tears down all hub sessions, releases any held wake lease,
-// clears cached status, and re-runs arbitration with a nil hub status.
+// Disabling revokes all resources immediately and drains their connections asynchronously.
+// Subsequent sessions wait for teardown and the idle callback to finish.
 func (m *Manager) SetEnabled(enabled bool) {
-	var waitDone chan struct{}
 	m.mu.Lock()
 	if m.closed || m.enabled == enabled {
 		m.mu.Unlock()
@@ -407,7 +460,7 @@ func (m *Manager) SetEnabled(enabled bool) {
 	m.stopIdleTimerLocked()
 	if !enabled {
 		m.stopArbTimerLocked()
-		waitDone = m.beginFullTeardownLocked(ManagerStateDisabled, true)
+		m.beginFullTeardownLocked(ManagerStateDisabled, true)
 		m.attemptCond.Broadcast()
 	} else {
 		if m.wantsWatchLocked() {
@@ -422,9 +475,6 @@ func (m *Manager) SetEnabled(enabled bool) {
 	}
 	m.mu.Unlock()
 
-	if waitDone != nil {
-		<-waitDone
-	}
 	m.drainNotifications()
 }
 
@@ -496,16 +546,24 @@ func (m *Manager) SetBackgroundPolicy(policy BackgroundPolicy) {
 // service immediately and falls back to BackgroundSuspend when idle.
 func (m *Manager) SetService(reg *ServiceRegistration) {
 	var oldSess *Session
-	var oldListeners []net.Listener
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return
 	}
 	if reg == nil {
+		if m.service == nil {
+			m.mu.Unlock()
+			return
+		}
 		m.service = nil
 	} else {
-		cp := cloneServiceRegistration(*reg)
+		cp := normalizedService(*reg)
+		if reflect.DeepEqual(m.service, &cp) {
+			m.mu.Unlock()
+			return
+		}
 		m.service = &cp
 		if m.cfg.AppID == "" && cp.AppID != "" {
 			m.cfg.AppID = cp.AppID
@@ -518,9 +576,9 @@ func (m *Manager) SetService(reg *ServiceRegistration) {
 	oldSess = m.svcSession
 	m.svcSession = nil
 	m.serviceHeldOnHub = false
-	oldListeners = m.inboundListeners
-	m.inboundListeners = nil
-	m.inboundActive = false
+	m.resetResourceLocked(serviceResource)
+	m.stopInboundLocked()
+	m.signalReconcileLocked()
 	m.bumpStateLocked(false)
 
 	if m.enabled && !m.wantsWatchLocked() {
@@ -528,8 +586,8 @@ func (m *Manager) SetService(reg *ServiceRegistration) {
 			m.stopIdleTimerLocked()
 			if !m.sessionRunning {
 				m.ensurePassiveInboundLocked(true)
-			} else {
-				m.signalReconcileLocked()
+			} else if m.watchRunning {
+				m.armIdleTimerLocked()
 			}
 		} else if m.sessionRunning {
 			m.armIdleTimerLocked()
@@ -542,9 +600,7 @@ func (m *Manager) SetService(reg *ServiceRegistration) {
 	if oldSess != nil {
 		_ = oldSess.Close()
 	}
-	for _, ln := range oldListeners {
-		_ = ln.Close()
-	}
+
 	m.drainNotifications()
 }
 
@@ -591,6 +647,7 @@ func (m *Manager) AcquireActivity(reason string) func() {
 			}
 			delete(m.activeLeases, id)
 			if len(m.activeLeases) == 0 {
+				m.resetResourceLocked(leaseResource)
 				closeLease = m.leaseSession
 				m.leaseSession = nil
 				m.leaseHeldOnHub = false
@@ -621,6 +678,10 @@ func (m *Manager) EnsureAwake(ctx context.Context) (*Status, error) {
 		ctx = context.Background()
 	}
 	m.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
 	if m.closed {
 		m.mu.Unlock()
 		return nil, ErrClosed
@@ -641,6 +702,7 @@ func (m *Manager) EnsureAwake(ctx context.Context) (*Status, error) {
 	startSeq := m.attemptSeq
 	m.stopIdleTimerLocked()
 	m.ensureActiveWatchLocked(true)
+	watch := m.watchEpoch
 	m.signalWakeRetryLocked()
 	if !m.wantsWatchLocked() {
 		m.armIdleTimerLocked()
@@ -662,17 +724,17 @@ func (m *Manager) EnsureAwake(ctx context.Context) (*Status, error) {
 		if m.closed {
 			return nil, ErrClosed
 		}
-		if !m.enabled {
+		if !m.enabled || !m.watchRunning || m.watchEpoch != watch {
 			return nil, ErrUnavailable
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		if m.connected && m.status != nil {
 			return cloneStatusPtr(m.status), nil
 		}
 		if m.attemptSeq > startSeq && m.lastErr != nil {
 			return nil, m.lastErr
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
 		}
 		m.attemptCond.Wait()
 	}
@@ -704,13 +766,21 @@ func (m *Manager) Snapshot() ManagerSnapshot {
 func (m *Manager) IsSuspended() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.suspended || !m.enabled || m.closed
+	return m.suspended || m.starting || !m.enabled || m.closed
 }
 
 // Status returns a defensive copy of the latest cached hub Status, or nil if unavailable.
 func (m *Manager) Status() *Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.liveStatusLocked()
+}
+
+// liveStatusLocked hides the passive comparison baseline until Watch confirms it.
+func (m *Manager) liveStatusLocked() *Status {
+	if !m.connected {
+		return nil
+	}
 	return cloneStatusPtr(m.status)
 }
 
@@ -721,959 +791,14 @@ func (m *Manager) Peers() []PeerRecord {
 	return clonePeerRecords(m.peers)
 }
 
-// normalizeBackgroundPolicy maps unset or unknown policies safely to BackgroundSuspend.
-func normalizeBackgroundPolicy(p BackgroundPolicy) BackgroundPolicy {
-	if p == BackgroundPassiveInbound {
-		return BackgroundPassiveInbound
-	}
-	return BackgroundSuspend
-}
-
-// wantsWatchLocked reports whether Manager needs an active OpWatch stream without IdleGrace.
-func (m *Manager) wantsWatchLocked() bool {
-	return m.enabled && (m.foreground || len(m.activeLeases) > 0)
-}
-
-// wantsPassiveInboundLocked reports whether BackgroundPassiveInbound applies when backgrounded and idle.
-func (m *Manager) wantsPassiveInboundLocked() bool {
-	return m.enabled && m.bgPolicy == BackgroundPassiveInbound && m.service != nil
-}
-
-// ensureSessionLocked starts the shared session epoch (reconcileLoop) if not already running.
-func (m *Manager) ensureSessionLocked(emitWake bool) (uint64, chan struct{}) {
-	if m.sessionRunning {
-		return m.epoch, m.teardownDone
-	}
-	wasSuspended := m.suspended
-	m.epoch++
-	epoch := m.epoch
-	prevTeardown := m.teardownDone
-	m.sessionRunning = true
-	m.suspended = false
-	m.lastErr = nil
-	sCtx, sCancel := context.WithCancel(m.parentCtx)
-	wg := &sync.WaitGroup{}
-	recCh := make(chan struct{}, 1)
-	m.sessionCtx = sCtx
-	m.sessionCancel = sCancel
-	m.sessionWG = wg
-	m.reconcileCh = recCh
-
-	wg.Add(1)
-	go m.reconcileLoop(sCtx, epoch, prevTeardown, recCh, wg)
-
-	if emitWake && wasSuspended && m.cfg.OnWake != nil {
-		wakeFn := m.cfg.OnWake
-		go wakeFn()
-	}
-	return epoch, prevTeardown
-}
-
-// ensureActiveWatchLocked ensures both the session epoch and the single OpWatch stream are running.
-func (m *Manager) ensureActiveWatchLocked(emitWake bool) {
-	if m.closed || !m.enabled {
-		return
-	}
-	epoch, prevTeardown := m.ensureSessionLocked(emitWake)
-	if m.watchRunning {
-		return
-	}
-	m.watchEpoch++
-	wEpoch := m.watchEpoch
-	prevWatchDone := m.watchDone
-	wCtx, wCancel := context.WithCancel(m.sessionCtx)
-	wakeCh := make(chan struct{}, 1)
-	wDone := make(chan struct{})
-	m.watchRunning = true
-	m.watchCancel = wCancel
-	m.watchDone = wDone
-	m.wakeRetryCh = wakeCh
-	if m.connected && m.status != nil {
-		m.state = ManagerStateConnected
-	} else {
-		m.state = ManagerStateConnecting
-	}
-	m.bumpStateLocked(false)
-
-	wg := m.sessionWG
-	wg.Add(1)
-	go m.watchLoop(wCtx, epoch, wEpoch, prevTeardown, prevWatchDone, wakeCh, wDone, wg)
-}
-
-// ensurePassiveInboundLocked starts the session epoch directly in BackgroundPassiveInbound mode
-// without opening OpWatch, registering ServiceRegistration (and ListenInbound only if required).
-func (m *Manager) ensurePassiveInboundLocked(emitWake bool) {
-	if m.closed || !m.enabled || m.service == nil {
-		return
-	}
-	m.ensureSessionLocked(emitWake)
-	m.state = ManagerStatePassiveInbound
-	m.bumpStateLocked(false)
-	m.signalReconcileLocked()
-}
-
-// stopWatchOnlyLocked closes OpWatch while preserving ServiceRegistration and ListenInbound
-// for BackgroundPassiveInbound mode (zero periodic timers, zero peer/detail hub polling).
-func (m *Manager) stopWatchOnlyLocked() {
-	if m.watchCancel != nil {
-		m.watchCancel()
-		m.watchCancel = nil
-	}
-	m.watchRunning = false
-	m.wakeRetryCh = nil
-	m.peers = nil
-	m.state = ManagerStatePassiveInbound
-	m.bumpStateLocked(false)
-	m.signalReconcileLocked()
-}
-
-// beginFullTeardownLocked stops OpWatch plus all sessions/listeners and waits for sockets
-// to close cleanly before optionally invoking OnIdleSuspend (only if no newer epoch started).
-func (m *Manager) beginFullTeardownLocked(nextState ManagerState, invokeIdleSuspend bool) chan struct{} {
-	if !m.sessionRunning {
-		m.suspended = true
-		m.watchRunning = false
-		m.state = nextState
-		if m.status != nil || len(m.peers) > 0 || m.connected {
-			m.status = nil
-			m.peers = nil
-			m.connected = false
-			m.bumpStateLocked(true)
-		} else {
-			m.bumpStateLocked(false)
-		}
-		return m.teardownDone
-	}
-
-	myEpoch := m.epoch
-	wCancel := m.watchCancel
-	sCancel := m.sessionCancel
-	wg := m.sessionWG
-	svcSess := m.svcSession
-	leaseSess := m.leaseSession
-	listeners := m.inboundListeners
-
-	m.sessionRunning = false
-	m.watchRunning = false
-	m.suspended = true
-	m.connected = false
-	m.state = nextState
-	m.status = nil
-	m.peers = nil
-	m.watchCancel = nil
-	m.watchDone = nil
-	m.sessionCtx = nil
-	m.sessionCancel = nil
-	m.sessionWG = nil
-	m.wakeRetryCh = nil
-	m.reconcileCh = nil
-	m.svcSession = nil
-	m.leaseSession = nil
-	m.inboundListeners = nil
-	m.serviceHeldOnHub = false
-	m.leaseHeldOnHub = false
-	m.inboundActive = false
-	m.bumpStateLocked(true)
-
-	done := make(chan struct{})
-	m.teardownDone = done
-
-	go func() {
-		defer close(done)
-		if leaseSess != nil {
-			_ = leaseSess.Close()
-		}
-		if svcSess != nil {
-			_ = svcSess.Close()
-		}
-		for _, ln := range listeners {
-			_ = ln.Close()
-		}
-		if wCancel != nil {
-			wCancel()
-		}
-		if sCancel != nil {
-			sCancel()
-		}
-		if wg != nil {
-			wg.Wait()
-		}
-
-		// Invoke OnIdleSuspend only after every bridge socketpair/Unix connection has closed,
-		// and only if no new wake epoch started in the meantime.
-		if invokeIdleSuspend && m.cfg.OnIdleSuspend != nil {
-			m.mu.Lock()
-			stillSuspended := !m.sessionRunning && m.epoch == myEpoch
-			m.mu.Unlock()
-			if stillSuspended {
-				m.cfg.OnIdleSuspend()
-			}
-		}
-	}()
-	return done
-}
-
-// armIdleTimerLocked schedules one-shot idle transition after IdleGrace.
-func (m *Manager) armIdleTimerLocked() {
-	m.stopIdleTimerLocked()
-	myEpoch := m.epoch
-	delay := m.idleGrace
-	if delay == 0 {
-		go m.applyIdlePolicy(myEpoch)
-		return
-	}
-	m.idleTimer = time.AfterFunc(delay, func() {
-		m.applyIdlePolicy(myEpoch)
-	})
-}
-
-// applyIdlePolicy executes the configured BackgroundPolicy if Manager is still idle.
-func (m *Manager) applyIdlePolicy(expectedEpoch uint64) {
-	m.mu.Lock()
-	if m.closed || !m.enabled || !m.sessionRunning || m.epoch != expectedEpoch || m.wantsWatchLocked() {
-		m.mu.Unlock()
-		return
-	}
-	m.stopIdleTimerLocked()
-	if m.wantsPassiveInboundLocked() {
-		// Role-aware PassiveInbound: close OpWatch immediately so the hub stops pushing
-		// peer/detail snapshots while keeping ServiceRegistration (+ ListenInbound if userspace)
-		// open with zero timers and zero AcquireLease.
-		m.stopWatchOnlyLocked()
-	} else {
-		// Role-aware Suspend: close everything cleanly and invoke OnIdleSuspend (unbindService).
-		m.beginFullTeardownLocked(ManagerStateSuspended, true)
-	}
-	m.attemptCond.Broadcast()
-	m.mu.Unlock()
-	m.drainNotifications()
-}
-
-// stopIdleTimerLocked cancels any armed IdleGrace timer.
-func (m *Manager) stopIdleTimerLocked() {
-	if m.idleTimer != nil {
-		m.idleTimer.Stop()
-		m.idleTimer = nil
-	}
-}
-
-// stopArbTimerLocked cancels any armed disconnect-debounce arbitration re-check timer.
-func (m *Manager) stopArbTimerLocked() {
-	if m.arbTimer != nil {
-		m.arbTimer.Stop()
-		m.arbTimer = nil
-	}
-}
-
-// signalWakeRetryLocked wakes an active watchLoop that is waiting in reconnect backoff.
-func (m *Manager) signalWakeRetryLocked() {
-	if m.wakeRetryCh == nil {
-		return
-	}
-	select {
-	case m.wakeRetryCh <- struct{}{}:
-	default:
-	}
-}
-
-// signalReconcileLocked wakes the active session/listener reconciler goroutine.
-func (m *Manager) signalReconcileLocked() {
-	if m.reconcileCh == nil {
-		return
-	}
-	select {
-	case m.reconcileCh <- struct{}{}:
-	default:
-	}
-}
-
-// watchLoop runs the single event-driven OpWatch stream while active, reconnecting
-// with bounded exponential backoff only while active (exits immediately on PassiveInbound or Suspend).
-func (m *Manager) watchLoop(
-	ctx context.Context,
-	epoch uint64,
-	watchEpoch uint64,
-	prevTeardown chan struct{},
-	prevWatchDone chan struct{},
-	wakeRetryCh <-chan struct{},
-	watchDone chan struct{},
-	wg *sync.WaitGroup,
-) {
-	defer wg.Done()
-	defer close(watchDone)
-
-	if prevTeardown != nil {
-		select {
-		case <-prevTeardown:
-		case <-ctx.Done():
-			return
-		}
-	}
-	if prevWatchDone != nil {
-		select {
-		case <-prevWatchDone:
-		case <-ctx.Done():
-			return
-		}
-	}
-
-	backoff := m.reconnectInitial
-	for ctx.Err() == nil {
-		sawEvent := false
-		sawPeers := false
-		err := m.client.Watch(ctx, func(ev WatchEvent) {
-			if ctx.Err() != nil {
-				return
-			}
-			firstEvent := !sawEvent
-			sawEvent = true
-			backoff = m.reconnectInitial
-
-			m.mu.Lock()
-			if m.epoch != epoch || m.watchEpoch != watchEpoch || !m.watchRunning {
-				m.mu.Unlock()
-				return
-			}
-			statusChanged := false
-			if ev.Status != nil {
-				cp := cloneStatus(*ev.Status)
-				m.status = &cp
-				statusChanged = true
-			}
-			kindLower := strings.ToLower(strings.TrimSpace(ev.Kind))
-			if ev.Peers != nil || kindLower == "peers" || kindLower == "snapshot" {
-				m.peers = clonePeerRecords(ev.Peers)
-				sawPeers = true
-			}
-			m.connected = true
-			m.state = ManagerStateConnected
-			m.lastErr = nil
-			m.updatedAt = time.Now()
-			if firstEvent {
-				m.attemptSeq++
-			}
-			m.bumpStateLocked(statusChanged || firstEvent)
-			m.signalReconcileLocked()
-			m.attemptCond.Broadcast()
-			m.mu.Unlock()
-
-			// If an older hub emits only a Status event on initial Watch connect, fetch
-			// Peers once on connect (never on a ticker) so Manager.Peers() is populated.
-			if firstEvent && !sawPeers && ev.Status != nil {
-				m.mu.Lock()
-				if m.epoch == epoch && m.sessionRunning && m.sessionWG != nil {
-					swg := m.sessionWG
-					swg.Add(1)
-					m.mu.Unlock()
-					go m.fetchInitialPeersOnce(ctx, epoch, watchEpoch, swg)
-				} else {
-					m.mu.Unlock()
-				}
-			}
-			m.drainNotifications()
-		})
-
-		if ctx.Err() != nil {
-			return
-		}
-
-		// Watch stream ended or failed while active: drop ephemeral sessions and
-		// notify arbitration so disconnect debounce begins cleanly.
-		var dropSvc, dropLease *Session
-		var dropListeners []net.Listener
-		m.mu.Lock()
-		if m.epoch != epoch || m.watchEpoch != watchEpoch || !m.watchRunning {
-			m.mu.Unlock()
-			return
-		}
-		wasConnected := m.connected
-		m.connected = false
-		m.status = nil
-		m.peers = nil
-		m.lastErr = err
-		m.state = ManagerStateDisconnected
-		m.attemptSeq++
-		dropSvc = m.svcSession
-		m.svcSession = nil
-		m.serviceHeldOnHub = false
-		dropLease = m.leaseSession
-		m.leaseSession = nil
-		m.leaseHeldOnHub = false
-		dropListeners = m.inboundListeners
-		m.inboundListeners = nil
-		m.inboundActive = false
-		m.bumpStateLocked(wasConnected)
-		m.attemptCond.Broadcast()
-		m.mu.Unlock()
-
-		if dropLease != nil {
-			_ = dropLease.Close()
-		}
-		if dropSvc != nil {
-			_ = dropSvc.Close()
-		}
-		for _, ln := range dropListeners {
-			_ = ln.Close()
-		}
-		m.drainNotifications()
-
-		timer := time.NewTimer(backoff)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-wakeRetryCh:
-			timer.Stop()
-			backoff = m.reconnectInitial
-		case <-timer.C:
-			backoff *= 2
-			if backoff > m.reconnectMax {
-				backoff = m.reconnectMax
-			}
-		}
-	}
-}
-
-// fetchInitialPeersOnce populates initial peers once when a hub's initial Watch event omits Peers.
-func (m *Manager) fetchInitialPeersOnce(ctx context.Context, epoch, watchEpoch uint64, wg *sync.WaitGroup) {
-	defer wg.Done()
-	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	peers, err := m.client.Peers(pCtx)
-	if err != nil || ctx.Err() != nil {
-		return
-	}
-	m.mu.Lock()
-	if m.epoch != epoch || m.watchEpoch != watchEpoch || !m.watchRunning || !m.connected || m.peers != nil {
-		m.mu.Unlock()
-		return
-	}
-	m.peers = clonePeerRecords(peers)
-	m.updatedAt = time.Now()
-	m.bumpStateLocked(false)
-	m.mu.Unlock()
-	m.drainNotifications()
-}
-
-// reconcileLoop event-drivenly synchronizes RegisterServiceSession, AcquireLease,
-// and ListenInbound sessions with the Manager's desired state across Active and PassiveInbound modes.
-func (m *Manager) reconcileLoop(ctx context.Context, epoch uint64, prevTeardown chan struct{}, reconcileCh <-chan struct{}, wg *sync.WaitGroup) {
-	defer wg.Done()
-	if prevTeardown != nil {
-		select {
-		case <-prevTeardown:
-		case <-ctx.Done():
-			return
-		}
-	}
-	backoff := m.reconnectInitial
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-reconcileCh:
-		}
-		for ctx.Err() == nil {
-			needRetry := m.reconcileResourcesOnce(ctx, epoch)
-			if !needRetry {
-				backoff = m.reconnectInitial
-				break
-			}
-			// Only retry in PassiveInbound when the hub was transiently unavailable while trying
-			// to establish ServiceRegistration; in Active mode watchLoop drives reconnects.
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-reconcileCh:
-				timer.Stop()
-				backoff = m.reconnectInitial
-			case <-timer.C:
-				backoff *= 2
-				if backoff > m.reconnectMax {
-					backoff = m.reconnectMax
-				}
-			}
-		}
-	}
-}
-
-// reconcileResourcesOnce aligns ServiceRegistration, AcquireLease, and ListenInbound
-// with desired state. Returns true only when PassiveInbound needs a retry backoff.
-func (m *Manager) reconcileResourcesOnce(ctx context.Context, epoch uint64) bool {
-	m.mu.Lock()
-	if m.epoch != epoch || !m.sessionRunning {
-		m.mu.Unlock()
-		return false
-	}
-	inPassiveOnly := !m.watchRunning && m.wantsPassiveInboundLocked()
-	hasStatus := m.status != nil
-	connected := m.connected
-	m.mu.Unlock()
-
-	// If started directly in PassiveInbound (or reconnecting after hub restart while in
-	// PassiveInbound without OpWatch), perform one single Status check to learn Dataplane.
-	if inPassiveOnly && (!connected || !hasStatus) {
-		sCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		st, err := m.client.Status(sCtx)
-		cancel()
-		if err != nil {
-			m.mu.Lock()
-			if m.epoch == epoch && m.sessionRunning && !m.watchRunning {
-				m.lastErr = err
-				m.bumpStateLocked(false)
-			}
-			m.mu.Unlock()
-			m.drainNotifications()
-			return true
-		}
-		m.mu.Lock()
-		if m.epoch == epoch && m.sessionRunning {
-			cp := cloneStatus(st)
-			m.status = &cp
-			m.connected = true
-			m.lastErr = nil
-			m.updatedAt = time.Now()
-			if !m.watchRunning {
-				m.state = ManagerStatePassiveInbound
-			}
-			m.bumpStateLocked(true)
-		}
-		m.mu.Unlock()
-		m.drainNotifications()
-	}
-
-	m.mu.Lock()
-	if m.epoch != epoch || !m.sessionRunning || !m.connected || m.status == nil {
-		m.mu.Unlock()
-		return false
-	}
-	st := cloneStatus(*m.status)
-	needSvc := m.service != nil && m.svcSession == nil
-	var svcReg ServiceRegistration
-	var svcGen uint64
-	if m.service != nil {
-		svcReg = cloneServiceRegistration(*m.service)
-		svcGen = m.serviceGen
-	}
-
-	// AcquireLease is held STRICTLY while activeLeases > 0 (never while idle in PassiveInbound!).
-	wantLease := len(m.activeLeases) > 0 && m.cfg.AppID != ""
-	needLease := wantLease && m.leaseSession == nil
-	leaseReason := m.joinedLeaseReasonsLocked()
-	var dropLease *Session
-	if !wantLease && m.leaseSession != nil {
-		dropLease = m.leaseSession
-		m.leaseSession = nil
-		m.leaseHeldOnHub = false
-		m.bumpStateLocked(false)
-	}
-
-	// ListenInbound is held ONLY when Dataplane requires userspace inbound forwarding
-	// (e.g. DataplaneAndroidUserspace); in Android VPN / desktop TUN mode it stays off.
-	wantInbound := m.service != nil && m.cfg.OnInbound != nil && m.listenFilter(st)
-	needInbound := wantInbound && len(m.inboundListeners) == 0
-	var dropInbound []net.Listener
-	if !wantInbound && len(m.inboundListeners) > 0 {
-		dropInbound = m.inboundListeners
-		m.inboundListeners = nil
-		m.inboundActive = false
-		m.bumpStateLocked(false)
-	}
-	m.mu.Unlock()
-
-	if dropLease != nil {
-		_ = dropLease.Close()
-	}
-	for _, ln := range dropInbound {
-		_ = ln.Close()
-	}
-
-	retryPassive := false
-
-	// 1. Register service session if needed.
-	if needSvc {
-		rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		sess, err := m.client.RegisterServiceSession(rCtx, svcReg)
-		cancel()
-		if err != nil {
-			if inPassiveOnly {
-				retryPassive = true
-			}
-		} else {
-			keep := false
-			var swg *sync.WaitGroup
-			m.mu.Lock()
-			if m.epoch == epoch && m.sessionRunning && m.connected && m.service != nil && m.serviceGen == svcGen && m.svcSession == nil && m.sessionWG != nil {
-				m.svcSession = sess
-				m.serviceHeldOnHub = true
-				m.bumpStateLocked(false)
-				swg = m.sessionWG
-				swg.Add(1)
-				keep = true
-			}
-			m.mu.Unlock()
-			if !keep {
-				_ = sess.Close()
-			} else {
-				go m.watchSessionDrop(ctx, epoch, sess, true, swg)
-			}
-		}
-	}
-
-	// 2. Acquire hub wake lease ONLY while activeLeases > 0.
-	if needLease {
-		lCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		sess, err := m.client.AcquireLease(lCtx, LeaseRequest{
-			AppID:   m.cfg.AppID,
-			AppName: m.cfg.AppName,
-			Reason:  leaseReason,
-		})
-		cancel()
-		if err == nil {
-			keep := false
-			var swg *sync.WaitGroup
-			m.mu.Lock()
-			if m.epoch == epoch && m.sessionRunning && m.connected && len(m.activeLeases) > 0 && m.leaseSession == nil && m.sessionWG != nil {
-				m.leaseSession = sess
-				m.leaseHeldOnHub = true
-				m.bumpStateLocked(false)
-				swg = m.sessionWG
-				swg.Add(1)
-				keep = true
-			}
-			m.mu.Unlock()
-			if !keep {
-				_ = sess.Close()
-			} else {
-				go m.watchSessionDrop(ctx, epoch, sess, false, swg)
-			}
-		}
-	}
-
-	// 3. Start ListenInbound listeners when needed (e.g. android_userspace).
-	if needInbound {
-		protos := svcReg.Protos
-		if len(protos) == 0 {
-			protos = []string{"tcp"}
-		}
-		var created []net.Listener
-		for _, proto := range protos {
-			ln := m.client.ListenInbound(ctx, ListenRequest{
-				AppID:   svcReg.AppID,
-				Service: svcReg.Service,
-				Port:    svcReg.Port,
-				Proto:   proto,
-			})
-			created = append(created, ln)
-		}
-		keep := false
-		m.mu.Lock()
-		if m.epoch == epoch && m.sessionRunning && m.connected && m.service != nil && m.serviceGen == svcGen && len(m.inboundListeners) == 0 {
-			m.inboundListeners = created
-			m.inboundActive = true
-			m.bumpStateLocked(false)
-			keep = true
-		}
-		m.mu.Unlock()
-		if !keep {
-			for _, ln := range created {
-				_ = ln.Close()
-			}
-		} else {
-			for _, ln := range created {
-				m.mu.Lock()
-				wg := m.sessionWG
-				if m.epoch == epoch && wg != nil {
-					wg.Add(1)
-					m.mu.Unlock()
-					go m.acceptInboundLoop(ctx, ln, wg)
-				} else {
-					m.mu.Unlock()
-					_ = ln.Close()
-				}
-			}
-		}
-	}
-
-	m.drainNotifications()
-	return retryPassive
-}
-
-// watchSessionDrop clears the tracked session pointer when the hub closes a persistent session.
-func (m *Manager) watchSessionDrop(ctx context.Context, epoch uint64, sess *Session, isService bool, wg *sync.WaitGroup) {
-	defer wg.Done()
-	select {
-	case <-sess.Done():
-	case <-ctx.Done():
-		return
-	}
-	var dropInbound []net.Listener
-	m.mu.Lock()
-	if m.epoch != epoch || !m.sessionRunning {
-		m.mu.Unlock()
-		return
-	}
-	changed := false
-	arbitrate := false
-	if isService && m.svcSession == sess {
-		m.svcSession = nil
-		m.serviceHeldOnHub = false
-		changed = true
-		// In PassiveInbound (no OpWatch), service session EOF signals hub disconnect/restart.
-		if !m.watchRunning {
-			if m.connected {
-				arbitrate = true
-			}
-			m.connected = false
-			m.status = nil
-			dropInbound = m.inboundListeners
-			m.inboundListeners = nil
-			m.inboundActive = false
-		}
-	} else if !isService && m.leaseSession == sess {
-		m.leaseSession = nil
-		m.leaseHeldOnHub = false
-		changed = true
-	}
-	if changed {
-		m.bumpStateLocked(arbitrate)
-		m.signalReconcileLocked()
-	}
-	m.mu.Unlock()
-	for _, ln := range dropInbound {
-		_ = ln.Close()
-	}
-	if changed {
-		m.drainNotifications()
-	}
-}
-
-// acceptInboundLoop forwards accepted virtual streams from ln to cfg.OnInbound until closed.
-func (m *Manager) acceptInboundLoop(ctx context.Context, ln net.Listener, wg *sync.WaitGroup) {
-	defer wg.Done()
-	defer ln.Close()
-	for ctx.Err() == nil {
-		conn, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, ErrClosed) {
-				return
-			}
-			t := time.NewTimer(500 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return
-			case <-t.C:
-			}
-			continue
-		}
-		if m.cfg.OnInbound != nil {
-			go m.cfg.OnInbound(conn)
-		} else {
-			_ = conn.Close()
-		}
-	}
-}
-
-// drainNotifications delivers serialized, monotonic Arbitrate and OnUpdate callbacks
-// outside internal locks without spawning background goroutines or risking re-entrant deadlocks.
-func (m *Manager) drainNotifications() {
-	m.mu.Lock()
-	if m.notifyActive {
-		m.mu.Unlock()
-		return
-	}
-	m.notifyActive = true
-	m.mu.Unlock()
-
-	for {
-		m.mu.Lock()
-		if m.stateSeq == m.lastNotified && m.arbSeq == m.lastArbSeq {
-			m.notifyActive = false
-			m.mu.Unlock()
-			return
-		}
-		snap := m.snapshotLocked()
-		needArb := m.cfg.Arbitrate != nil && m.arbSeq != m.lastArbSeq
-		needUpd := m.cfg.OnUpdate != nil && m.stateSeq != m.lastNotified
-		m.lastArbSeq = m.arbSeq
-		m.lastNotified = m.stateSeq
-		arbFn := m.cfg.Arbitrate
-		updFn := m.cfg.OnUpdate
-		m.mu.Unlock()
-
-		if needArb {
-			pending := arbFn(cloneStatusPtr(snap.Status))
-			m.handleArbitratePending(pending)
-		}
-		if needUpd {
-			updFn(snap)
-		}
-	}
-}
-
-// handleArbitratePending arms or disarms a single one-shot timer for disconnect-debounce re-checks.
-func (m *Manager) handleArbitratePending(pending bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !pending || m.closed {
-		m.stopArbTimerLocked()
-		return
-	}
-	if m.arbTimer != nil {
-		return
-	}
-	delay := m.arbitrateDebounce + 25*time.Millisecond
-	m.arbTimer = time.AfterFunc(delay, func() {
-		m.mu.Lock()
-		m.arbTimer = nil
-		if m.closed {
-			m.mu.Unlock()
-			return
-		}
-		m.arbSeq++
-		m.stateSeq++
-		m.mu.Unlock()
-		m.drainNotifications()
-	})
-}
-
-// bumpStateLocked increments state notification sequence counters under m.mu.
-func (m *Manager) bumpStateLocked(arbitrate bool) {
-	m.stateSeq++
-	if arbitrate {
-		m.arbSeq++
-	}
-}
-
-// snapshotLocked creates a deep copy of Manager state while m.mu is held.
-func (m *Manager) snapshotLocked() ManagerSnapshot {
-	reasons := m.leaseReasonsLocked()
-	return ManagerSnapshot{
-		State:             m.state,
-		BackgroundPolicy:  m.bgPolicy,
-		Enabled:           m.enabled,
-		Foreground:        m.foreground,
-		Suspended:         m.suspended,
-		WatchActive:       m.watchRunning,
-		Connected:         m.connected,
-		ActiveLeases:      len(m.activeLeases),
-		LeaseReasons:      reasons,
-		LeaseHeldOnHub:    m.leaseHeldOnHub,
-		ServiceRegistered: m.serviceHeldOnHub,
-		InboundListening:  m.inboundActive,
-		Status:            cloneStatusPtr(m.status),
-		Peers:             clonePeerRecords(m.peers),
-		LastError:         m.lastErr,
-		UpdatedAt:         m.updatedAt,
-	}
-}
-
-// leaseReasonsLocked returns a deduplicated, sorted list of active activity lease reasons.
-func (m *Manager) leaseReasonsLocked() []string {
-	if len(m.activeLeases) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(m.activeLeases))
-	out := make([]string, 0, len(m.activeLeases))
-	for _, r := range m.activeLeases {
-		if _, dup := seen[r]; !dup {
-			seen[r] = struct{}{}
-			out = append(out, r)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-// joinedLeaseReasonsLocked formats active lease reasons within bridge metadata limits.
-func (m *Manager) joinedLeaseReasonsLocked() string {
-	reasons := m.leaseReasonsLocked()
-	joined := strings.Join(reasons, ",")
-	if len(joined) > maxMetaValLen {
-		joined = joined[:maxMetaValLen]
-	}
-	return joined
-}
-
-// cloneServiceRegistration returns a deep copy of reg.
-func cloneServiceRegistration(reg ServiceRegistration) ServiceRegistration {
-	cp := reg
-	if len(reg.Protos) > 0 {
-		cp.Protos = append([]string(nil), reg.Protos...)
-	}
-	if len(reg.Meta) > 0 {
-		cp.Meta = make(map[string]string, len(reg.Meta))
-		for k, v := range reg.Meta {
-			cp.Meta[k] = v
+// normalizedService canonicalizes valid registrations without mutating caller storage.
+func normalizedService(reg ServiceRegistration) ServiceRegistration {
+	cp := cloneServiceRegistration(reg)
+	if ValidateServiceRegistration(&cp) == nil {
+		slices.Sort(cp.Protos)
+		if len(cp.Meta) == 0 {
+			cp.Meta = nil
 		}
 	}
 	return cp
-}
-
-// cloneStatus returns a deep copy of st.
-func cloneStatus(st Status) Status {
-	cp := st
-	if len(st.ConnectedApps) > 0 {
-		cp.ConnectedApps = make([]ConnectedApp, len(st.ConnectedApps))
-		for i, a := range st.ConnectedApps {
-			ca := a
-			if len(a.Services) > 0 {
-				ca.Services = make([]ServiceRegistration, len(a.Services))
-				for j, s := range a.Services {
-					ca.Services[j] = cloneServiceRegistration(s)
-				}
-			}
-			cp.ConnectedApps[i] = ca
-		}
-	}
-	if len(st.Networks) > 0 {
-		cp.Networks = append([]NetworkStatus(nil), st.Networks...)
-	}
-	if len(st.Capabilities) > 0 {
-		cp.Capabilities = append([]string(nil), st.Capabilities...)
-	}
-	return cp
-}
-
-// cloneStatusPtr returns a deep copy of st or nil.
-func cloneStatusPtr(st *Status) *Status {
-	if st == nil {
-		return nil
-	}
-	cp := cloneStatus(*st)
-	return &cp
-}
-
-// clonePeerRecords returns a deep copy of peers.
-func clonePeerRecords(peers []PeerRecord) []PeerRecord {
-	if peers == nil {
-		return nil
-	}
-	out := make([]PeerRecord, len(peers))
-	for i, p := range peers {
-		cp := p
-		if len(p.IPv4s) > 0 {
-			cp.IPv4s = append([]string(nil), p.IPv4s...)
-		}
-		if len(p.IPv6s) > 0 {
-			cp.IPv6s = append([]string(nil), p.IPv6s...)
-		}
-		if len(p.NetworkIDs) > 0 {
-			cp.NetworkIDs = append([]string(nil), p.NetworkIDs...)
-		}
-		if len(p.PublicNetIDs) > 0 {
-			cp.PublicNetIDs = append([]string(nil), p.PublicNetIDs...)
-		}
-		if len(p.Services) > 0 {
-			cp.Services = make([]ServiceRegistration, len(p.Services))
-			for j, s := range p.Services {
-				cp.Services[j] = cloneServiceRegistration(s)
-			}
-		}
-		out[i] = cp
-	}
-	return out
 }

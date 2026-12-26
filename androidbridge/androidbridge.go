@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"path/filepath"
 	"strings"
@@ -56,16 +57,14 @@ const (
 	IdentityFileName = "mygo_node_id.json"
 )
 
-// officialPackages enumerates the built-in official sibling MyGo Android
-// applicationIds used as a static fallback alongside dynamic IdentityProviderAction discovery.
+// officialPackages preserves legacy package hints independently of signer trust.
 var officialPackages = []string{
 	"com.yuanzhe.easytiermygo",
-	"com.yuanzhe.androfuse",
 	"com.yuanzhe.kyokai",
 	"com.yuanzhe.nextcloudmygo",
 }
 
-// OfficialPackages returns a defensive copy of the official MyGo Android package list.
+// OfficialPackages returns compatibility hints. Discover participants by action and authority.
 func OfficialPackages() []string {
 	return append([]string(nil), officialPackages...)
 }
@@ -134,38 +133,36 @@ func NormalizeCertSHA256(raw string) (string, bool) {
 	return clean, true
 }
 
-// IsAuthorized reports whether every active signing certificate in
-// callerCertsSHA256 is valid and matches either the pinned official allowlist
-// or (when allowSameSigner is true) selfCertsSHA256. Fails closed on empty or
-// partially untrusted multi-signer caller certificate lists.
+// IsAuthorized requires all active signers to be pinned or, when enabled,
+// exact equality of the two nonempty active signer sets.
 func (a *CertAllowlist) IsAuthorized(callerCertsSHA256 []string, selfCertsSHA256 []string) bool {
 	if a == nil || len(callerCertsSHA256) == 0 {
 		return false
 	}
-	var selfSet map[string]struct{}
-	if a.allowSameSigner && len(selfCertsSHA256) > 0 {
-		selfSet = make(map[string]struct{}, len(selfCertsSHA256))
-		for _, s := range selfCertsSHA256 {
-			if norm, ok := NormalizeCertSHA256(s); ok {
-				selfSet[norm] = struct{}{}
-			}
-		}
-	}
+	caller := make(map[string]struct{}, len(callerCertsSHA256))
+	allPinned := true
 	for _, raw := range callerCertsSHA256 {
 		norm, ok := NormalizeCertSHA256(raw)
 		if !ok {
 			return false
 		}
-		_, pinnedOK := a.pinned[norm]
-		sameOK := false
-		if selfSet != nil {
-			_, sameOK = selfSet[norm]
-		}
-		if !pinnedOK && !sameOK {
-			return false
+		caller[norm] = struct{}{}
+		if _, ok := a.pinned[norm]; !ok {
+			allPinned = false
 		}
 	}
-	return true
+	if allPinned || !a.allowSameSigner {
+		return allPinned
+	}
+	self := make(map[string]struct{}, len(selfCertsSHA256))
+	for _, s := range selfCertsSHA256 {
+		norm, ok := NormalizeCertSHA256(s)
+		if !ok {
+			return false
+		}
+		self[norm] = struct{}{}
+	}
+	return maps.Equal(caller, self)
 }
 
 // IdentityRecord is persisted in <filesDir>/mygo_node_id.json and bound to
@@ -186,9 +183,13 @@ type PeerIdentity struct {
 	CreatedAtMs int64         `json:"created_at_ms"`
 }
 
+// identityCommit serializes local file decisions after sibling IPC completes.
+var identityCommit sync.Mutex
+
 // ResolveIdentity runs Earliest-Timestamp-Wins NodeID consensus across the local
 // app's cached mygo_node_id.json and any installed official MyGo sibling apps.
-// Inputs: localDir is the app's private filesDir; selfAndroidID is Settings.Secure.ANDROID_ID;
+// Inputs: localDir is a Go-owned directory, or empty when Kotlin owns persistence.
+// selfAndroidID is Settings.Secure.ANDROID_ID;
 // selfPackage is this APK's package name; peers are verified sibling answers; nowMs is current UTC ms.
 // Returns: the winning IdentityRecord, persisted atomically to localDir/mygo_node_id.json.
 // Notes: A cached local record whose SelfAndroidID does not match selfAndroidID
@@ -206,6 +207,8 @@ func ResolveIdentity(localDir, selfAndroidID, selfPackage string, peers []PeerId
 
 	path := ""
 	if strings.TrimSpace(localDir) != "" {
+		identityCommit.Lock()
+		defer identityCommit.Unlock()
 		path = filepath.Join(localDir, IdentityFileName)
 	}
 
@@ -283,6 +286,7 @@ func ResolveIdentity(localDir, selfAndroidID, selfPackage string, peers []PeerId
 // LinkSnapshot represents one Android ConnectivityManager network link exported
 // from Kotlin on Android 11+ (targetSdk 36) where netlink enumeration is blocked.
 type LinkSnapshot struct {
+	Index        int      `json:"index,omitempty"`
 	Name         string   `json:"name"`
 	Up           bool     `json:"up"`
 	Loopback     bool     `json:"loopback"`
@@ -322,6 +326,7 @@ func ToInterfaceSnapshots(links []LinkSnapshot) []netaddr.InterfaceSnapshot {
 			addrs = append(addrs, net.IPNet{IP: ip, Mask: ipNet.Mask})
 		}
 		out = append(out, netaddr.InterfaceSnapshot{
+			Index:     l.Index,
 			Name:      strings.TrimSpace(l.Name),
 			Flags:     flags,
 			HasHWAddr: l.HasHWAddr,
@@ -339,7 +344,8 @@ type NativeProvider interface {
 	SelfAndroidID() (string, error)
 	// QuerySiblingIdentities queries installed official MyGo siblings via MyGoIdentityProvider.
 	QuerySiblingIdentities(ctx context.Context) ([]PeerIdentity, error)
-	// OpenBridgeFD binds Easytier-MyGo's BridgeService and returns a detached AF_UNIX socketpair FD.
+	// OpenBridgeFD transfers a detached socketpair FD on success. On error the
+	// provider retains responsibility for reclamation and returns a negative FD.
 	OpenBridgeFD(ctx context.Context) (int, error)
 	// LinkSnapshots returns active Android ConnectivityManager link properties.
 	LinkSnapshots() ([]LinkSnapshot, error)
@@ -353,21 +359,25 @@ type BridgeIdleSuspender interface {
 	CloseBridge()
 }
 
-// IdleSuspendHook returns a callback compatible with bridge.ManagerConfig.OnIdleSuspend
-// that invokes BridgeIdleSuspender.CloseBridge when the registered NativeProvider
-// implements it, allowing Easytier-MyGo to enter StateStandby and Android's Cached-App
-// Freezer to freeze idle backgrounded apps.
+// IdleSuspendHook captures the current registration for idle and terminal cleanup.
+// Register the provider first. A retired callback never looks up a successor.
 func IdleSuspendHook() func() {
+	providerMu.RLock()
+	owner, _ := provider.(BridgeIdleSuspender)
+	generation := providerGeneration
+	providerMu.RUnlock()
 	return func() {
-		if s, ok := CurrentProvider().(BridgeIdleSuspender); ok && s != nil {
-			s.CloseBridge()
+		if owner != nil && currentGeneration(generation) {
+			owner.CloseBridge()
 		}
 	}
 }
 
 var (
-	providerMu sync.RWMutex
-	provider   NativeProvider
+	providerMu         sync.RWMutex
+	provider           NativeProvider
+	providerGeneration uint64
+	registrationMu     sync.Mutex
 )
 
 // CurrentProvider returns the currently registered NativeProvider, or nil on desktop.
@@ -383,8 +393,12 @@ func CurrentProvider() NativeProvider {
 // Binder Os.socketpair hub IPC, and ConnectivityManager interface snapshots.
 // Side effects: updates global providers in nodeid, bridge, and netaddr.
 func RegisterNativeProvider(p NativeProvider, stateDir, selfPackage string) {
+	registrationMu.Lock()
+	defer registrationMu.Unlock()
 	providerMu.Lock()
 	provider = p
+	providerGeneration++
+	generation := providerGeneration
 	providerMu.Unlock()
 
 	if p == nil {
@@ -402,6 +416,11 @@ func RegisterNativeProvider(p NativeProvider, stateDir, selfPackage string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		peers, _ := p.QuerySiblingIdentities(ctx)
+		providerMu.RLock()
+		defer providerMu.RUnlock()
+		if generation != providerGeneration {
+			return nodeid.NodeID{}, nodeid.ErrUnavailable
+		}
 		rec, err := ResolveIdentity(stateDir, aid, selfPackage, peers, time.Now().UTC().UnixMilli())
 		if err != nil {
 			return nodeid.NodeID{}, err
@@ -410,11 +429,22 @@ func RegisterNativeProvider(p NativeProvider, stateDir, selfPackage string) {
 	})
 
 	bridge.RegisterPlatformDialer(func(ctx context.Context) (net.Conn, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !currentGeneration(generation) {
+			return nil, context.Canceled
+		}
 		fd, err := p.OpenBridgeFD(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return ConnFromFD(fd, "mygo-android-bridge")
+		conn, err := takeBridgeFD(ctx, fd)
+		if err == nil && !currentGeneration(generation) {
+			_ = conn.Close()
+			return nil, context.Canceled
+		}
+		return conn, err
 	})
 
 	netaddr.RegisterInterfaceProvider(func() ([]netaddr.InterfaceSnapshot, error) {
@@ -422,8 +452,31 @@ func RegisterNativeProvider(p NativeProvider, stateDir, selfPackage string) {
 		if err != nil {
 			return nil, err
 		}
+		if !currentGeneration(generation) {
+			return nil, context.Canceled
+		}
 		return ToInterfaceSnapshots(links), nil
 	})
+}
+
+// currentGeneration rejects callbacks retained across a provider replacement.
+func currentGeneration(generation uint64) bool {
+	providerMu.RLock()
+	defer providerMu.RUnlock()
+	return generation == providerGeneration
+}
+
+// takeBridgeFD consumes a successful native result even if cancellation raced handoff.
+func takeBridgeFD(ctx context.Context, fd int) (net.Conn, error) {
+	conn, err := ConnFromFD(fd, "mygo-android-bridge")
+	if err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // ErrInvalidFD reports a negative or invalid file descriptor passed to ConnFromFD.

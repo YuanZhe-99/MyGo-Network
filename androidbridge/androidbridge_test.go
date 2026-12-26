@@ -17,6 +17,32 @@ import (
 	"github.com/YuanZhe-99/MyGo-Network/nodeid"
 )
 
+// TestConcurrentIdentityCommit checks that a later writer cannot undo an earlier winner.
+func TestConcurrentIdentityCommit(t *testing.T) {
+	dir := t.TempDir()
+	const n = 32
+	start := make(chan struct{})
+	results := make(chan error, n)
+	for i := range n {
+		go func() {
+			<-start
+			peer := PeerIdentity{NodeID: nodeid.Derive("android", string(rune('a'+i))), CreatedAtMs: int64(i + 1)}
+			_, err := ResolveIdentity(dir, "self", "app", []PeerIdentity{peer}, 1000)
+			results <- err
+		}()
+	}
+	close(start)
+	for range n {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	got, err := ResolveIdentity(dir, "self", "app", nil, 1000)
+	if err != nil || got.CreatedAtMs != 1 || got.NodeID != nodeid.Derive("android", "a") {
+		t.Fatalf("earliest identity lost, timestamp=%d err=%v", got.CreatedAtMs, err)
+	}
+}
+
 func TestCertAllowlist(t *testing.T) {
 	officialA := strings.Repeat("aa", 32)
 	officialBColon := strings.Join(func() []string {
@@ -65,21 +91,21 @@ func TestCertAllowlist(t *testing.T) {
 func TestDefaultOfficialCertFingerprintsAndAllowlist(t *testing.T) {
 	fps := DefaultOfficialCertFingerprints()
 	if len(fps) != 4 {
-		t.Fatalf("expected 4 built-in official cert fingerprints, got %d: %v", len(fps), fps)
+		t.Fatalf("expected 4 built-in official cert fingerprints, got %d", len(fps))
 	}
 	seen := make(map[string]struct{}, len(fps))
 	for _, fp := range fps {
 		norm, ok := NormalizeCertSHA256(fp)
 		if !ok || norm != fp {
-			t.Fatalf("fingerprint %q is not normalized 64-hex lowercase", fp)
+			t.Fatal("fingerprint is not normalized 64-hex lowercase")
 		}
 		if _, dup := seen[fp]; dup {
-			t.Fatalf("duplicate official fingerprint %q", fp)
+			t.Fatal("duplicate official fingerprint")
 		}
 		seen[fp] = struct{}{}
 	}
 	if !slices.IsSorted(fps) {
-		t.Fatalf("expected DefaultOfficialCertFingerprints to be sorted: %v", fps)
+		t.Fatal("expected DefaultOfficialCertFingerprints to be sorted")
 	}
 
 	// Verify defensive copy: mutating returned slice must not affect subsequent calls.
@@ -94,10 +120,10 @@ func TestDefaultOfficialCertFingerprintsAndAllowlist(t *testing.T) {
 	debugSelf := strings.Repeat("ee", 32)
 	for _, fp := range fresh {
 		if !strictOfficial.IsAuthorized([]string{fp}, nil) {
-			t.Fatalf("official allowlist rejected built-in fingerprint %s", fp)
+			t.Fatal("official allowlist rejected built-in fingerprint")
 		}
 		if !strictOfficial.IsAuthorized([]string{strings.ToUpper(fp)}, nil) {
-			t.Fatalf("official allowlist rejected uppercase built-in fingerprint %s", fp)
+			t.Fatal("official allowlist rejected uppercase built-in fingerprint")
 		}
 		// Colon-separated format must also be authorized.
 		var colonParts []string
@@ -105,7 +131,7 @@ func TestDefaultOfficialCertFingerprintsAndAllowlist(t *testing.T) {
 			colonParts = append(colonParts, fp[i:i+2])
 		}
 		if !strictOfficial.IsAuthorized([]string{strings.Join(colonParts, ":")}, nil) {
-			t.Fatalf("official allowlist rejected colon-separated built-in fingerprint %s", fp)
+			t.Fatal("official allowlist rejected colon-separated built-in fingerprint")
 		}
 	}
 	if !strictOfficial.IsAuthorized([]string{fresh[0], fresh[1]}, nil) {
@@ -161,7 +187,7 @@ func TestKotlinTemplateParityAndNoTransitivePluginManifest(t *testing.T) {
 	slices.Sort(ktFps)
 	goFps := DefaultOfficialCertFingerprints()
 	if !slices.Equal(ktFps, goFps) {
-		t.Fatalf("Kotlin DEFAULT_OFFICIAL_SHA256 %v does not match Go DefaultOfficialCertFingerprints %v", ktFps, goFps)
+		t.Fatal("Kotlin and Go official certificate lists differ")
 	}
 
 	idKtBytes, err := os.ReadFile(filepath.Join("android", "MyGoIdentityProvider.kt"))
@@ -319,12 +345,12 @@ func TestResolveIdentityConsensusAndBackupInvalidation(t *testing.T) {
 	laterID, _ := nodeid.Parse("fedc ba98 7654 3210")
 	rec2, err := ResolveIdentity(dir, "0123456789abcdef", "com.yuanzhe.easytiermygo", []PeerIdentity{
 		{Package: "com.yuanzhe.kyokai", NodeID: laterID, CreatedAtMs: 1_700_000_010_000},
-		{Package: "com.yuanzhe.androfuse", NodeID: earlierID, CreatedAtMs: 1_700_000_001_000},
+		{Package: "sample.host", NodeID: earlierID, CreatedAtMs: 1_700_000_001_000},
 	}, 1_700_000_020_000)
 	if err != nil {
 		t.Fatalf("ResolveIdentity consensus failed: %v", err)
 	}
-	if rec2.NodeID != earlierID || rec2.SourcePackage != "com.yuanzhe.androfuse" {
+	if rec2.NodeID != earlierID || rec2.SourcePackage != "sample.host" {
 		t.Fatalf("expected earlier sibling to win, got %+v", rec2)
 	}
 
@@ -382,8 +408,30 @@ func (stubNativeProvider) OpenBridgeFD(context.Context) (int, error) { return -1
 func (stubNativeProvider) LinkSnapshots() ([]LinkSnapshot, error)    { return nil, nil }
 func (s *stubNativeProvider) CloseBridge()                           { s.closedBridge++ }
 
+// TestIdleHookGeneration rejects retired callbacks even if the same provider is registered again.
+func TestIdleHookGeneration(t *testing.T) {
+	defer RegisterNativeProvider(nil, "", "")
+	first, second := new(stubNativeProvider), new(stubNativeProvider)
+	RegisterNativeProvider(first, "", "")
+	old := IdleSuspendHook()
+	RegisterNativeProvider(second, "", "")
+	old()
+	if second.closedBridge != 0 {
+		t.Error("old callback closed replacement")
+	}
+	RegisterNativeProvider(first, "", "")
+	old()
+	if first.closedBridge != 0 {
+		t.Error("old callback closed a new generation of the same provider")
+	}
+	IdleSuspendHook()()
+	if first.closedBridge != 1 {
+		t.Error("current cleanup missing")
+	}
+}
+
 func TestRegisterNativeProviderAndInvalidFD(t *testing.T) {
-	if len(OfficialPackages()) < 4 {
+	if len(OfficialPackages()) != 3 || !slices.Contains(OfficialPackages(), BridgeServicePackage) {
 		t.Fatal("expected official sibling packages list")
 	}
 	stub := &stubNativeProvider{}

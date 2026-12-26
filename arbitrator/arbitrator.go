@@ -40,6 +40,8 @@ type NetworkConfig struct {
 	Secret                  string
 	PublicNetID             string
 	KeepLegacyHostBroadcast bool
+	// RequireInboundTCP prevents delegation to an outbound-only assistant.
+	RequireInboundTCP bool
 }
 
 // Evaluation reports the arbitration outcome for one NetworkConfig.
@@ -61,6 +63,8 @@ type Options struct {
 
 // netState tracks delegation history and disconnect debounce timestamps per network.
 type netState struct {
+	publicID          string
+	requireInbound    bool
 	delegated         bool
 	disconnectedSince time.Time
 }
@@ -97,19 +101,27 @@ func New(opts Options) *Arbitrator {
 // Returns: one Evaluation per entry in configs, preserving order.
 // Side effects: updates per-network delegation and disconnect debounce state.
 func (a *Arbitrator) Evaluate(configs []NetworkConfig, hub *bridge.Status) []Evaluation {
+	now := a.now()
+	hasInbound := hub != nil && (hub.CallerRouted || bridge.SupportsInboundTCP(*hub))
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	now := a.now()
 	hubByPub := map[string]string{}
+	inboundByPub := map[string]string{}
 	if hub != nil {
 		for _, n := range hub.Networks {
 			if !n.Connected {
 				continue
 			}
 			pub := strings.ToLower(strings.TrimSpace(n.PublicNetID))
-			if pub != "" {
+			if pub == "" {
+				continue
+			}
+			if _, known := hubByPub[pub]; !known {
 				hubByPub[pub] = n.ID
+			}
+			if _, known := inboundByPub[pub]; !known && (n.InboundTCP || !n.CapabilitiesKnown && hasInbound) {
+				inboundByPub[pub] = n.ID
 			}
 		}
 	}
@@ -128,13 +140,23 @@ func (a *Arbitrator) Evaluate(configs []NetworkConfig, hub *bridge.Status) []Eva
 		activeKeys[stateKey] = struct{}{}
 
 		st := a.states[stateKey]
-		if st == nil {
-			st = &netState{}
+		if st == nil || st.publicID != pub || st.requireInbound != cfg.RequireInboundTCP {
+			st = &netState{publicID: pub, requireInbound: cfg.RequireInboundTCP}
 			a.states[stateKey] = st
 		}
 
 		matchedID, matched := hubByPub[pub]
+		inboundID, inbound := inboundByPub[pub]
+		if matched && cfg.RequireInboundTCP && !inbound {
+			st.delegated = false
+			st.disconnectedSince = time.Time{}
+			out = append(out, Evaluation{NetworkID: cfg.ID, PublicNetID: pub, Decision: RunStandalone, HubMatched: true, MatchedHubNetworkID: matchedID, LegacyBroadcastActive: cfg.KeepLegacyHostBroadcast})
+			continue
+		}
 		if matched {
+			if cfg.RequireInboundTCP {
+				matchedID = inboundID
+			}
 			st.disconnectedSince = time.Time{}
 			if cfg.KeepLegacyHostBroadcast {
 				st.delegated = false

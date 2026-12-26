@@ -577,8 +577,8 @@ func TestFusionModeAutoBridgeAndPTRRecovery(t *testing.T) {
 		InvalidateLocalCache()
 	}()
 
-	t.Run("DetectLocalEndpoints auto-bridge and PTR recovery", func(t *testing.T) {
-		got := DetectLocalEndpoints(context.Background(), "42891", nil)
+	t.Run("explicit diagnostic auto-bridge and PTR recovery", func(t *testing.T) {
+		got := ProbeLocalEndpoints(context.Background(), "42891", nil)
 		has := map[string]AdvertisedEndpoint{}
 		for _, ep := range got {
 			has[ep.Addr] = ep
@@ -610,7 +610,7 @@ func TestFusionModeAutoBridgeAndPTRRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("MergeBridgeStatus bare-zone forward recovery without PTR", func(t *testing.T) {
+	t.Run("explicit bare-zone forward recovery without PTR", func(t *testing.T) {
 		st := &bridge.Status{
 			DNSAddr: dnsAddr,
 			Networks: []bridge.NetworkStatus{
@@ -624,7 +624,7 @@ func TestFusionModeAutoBridgeAndPTRRecovery(t *testing.T) {
 				},
 			},
 		}
-		got := MergeBridgeStatus(nil, "42891", st)
+		got := RecoverBridgeNames(context.Background(), nil, "42891", st)
 		has := map[string]AdvertisedEndpoint{}
 		for _, ep := range got {
 			has[ep.Addr] = ep
@@ -843,7 +843,7 @@ func TestAsymmetricChannel1HostWithChannel3StandalonePeer(t *testing.T) {
 		},
 	}
 
-	hostAdv := DetectLocalEndpoints(context.Background(), "42891", hubStatus)
+	hostAdv := ProbeLocalEndpoints(context.Background(), "42891", hubStatus)
 	pos := map[string]int{}
 	for i, ep := range hostAdv {
 		pos[ep.Addr] = i

@@ -7,7 +7,7 @@
 - **EasyTier MyGo (`Easytier-MyGo`, GPL-3.0)**: `MyGo-Network` never imports or links `Easytier-MyGo`. Applications communicate with an installed `Easytier-MyGo` App Network Assistant strictly across process boundaries using the newline-delimited JSON and SOCKS5 IPC protocol (`mygo-netbridge/v1`) over OS local sockets or Android Binder `Os.socketpair` descriptors.
 - **EasyTier official binaries (`etcores`, LGPL-3.0)**: `MyGo-Network` does not bundle or link EasyTier binaries or source code. When a consuming desktop application explicitly invokes `etcores`, official release archives are fetched on demand from `https://github.com/EasyTier/EasyTier/releases`, verified against SHA-256 digests, and executed as separate child processes under EasyTier's LGPL-3.0 terms.
 
-## github.com/YuanZhe-99/MyGo-Helper@v0.1.0
+## github.com/YuanZhe-99/MyGo-Helper@v0.1.2
 
 MIT License
 
