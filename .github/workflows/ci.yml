@@ -26,7 +26,15 @@ jobs:
           sudo chmod a+rw /dev/kvm
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;35.0.0' 'emulator' 'system-images;android-35;google_apis;x86_64'
-          echo no | avdmanager create avd --force -n bridge --device pixel_6 -k 'system-images;android-35;google_apis;x86_64'
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/bridge-avds"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd --force -n bridge --device pixel_6 -p "$ANDROID_AVD_HOME/bridge.avd" -k 'system-images;android-35;google_apis;x86_64'
+          test -s "$ANDROID_AVD_HOME/bridge.avd/config.ini"
+          if [[ ! -s "$ANDROID_AVD_HOME/bridge.ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s/bridge.avd\ntarget=android-35\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/bridge.ini"
+          fi
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx bridge
           "$ANDROID_HOME/emulator/emulator" -accel-check
           df -h "$HOME"
       - name: Build the bridge and test APKs
@@ -52,7 +60,7 @@ jobs:
             fi
             sleep 3
           done
-          adb shell getprop ro.build.version.sdk
+          adb shell getprop ro.build.version.sdk | tr -d '\r' | grep -Fx 35
           gradle --no-daemon --max-workers=2 connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.mygo.BridgeRegressionTest
       - name: Require executed bridge tests
         run: |
