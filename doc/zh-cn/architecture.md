@@ -20,7 +20,7 @@
 | `bridge` | 版本化按行 JSON 协议（`mygo-netbridge/v1`，含对端 `Hostname`/`Platform` 与按需 `ResolveQuery.Refresh`）、基于 `MyGo-Helper/localipc` 对端凭据鉴权的 `AF_UNIX` 服务端、面向 Android `Os.socketpair` 描述符的 `ServeConn` 入口、角色感知零轮询 `Manager`（`BackgroundSuspend` 与 `BackgroundPassiveInbound`）、引用计数活动唤醒租约，以及流劫持 SOCKS5 与入站虚拟流转发。 |
 | `peerdisc` | 统一通道 1（App 组网助手）、通道 2（应用内置 `no_tun` EasyTier）与通道 3（`landisc` 局域网 mDNS）的 `NodeID` 节点发现、紧凑 32 字节动态端口网格主机名编解码（`FormatMeshHostname` `<svc>-<16hex>-<4hexport>` 及旧格式兼容）、按网络聚合的 `ByNetwork` 列表（含 `"lan"`），以及零后台定时器的按需缓存探测与解析。 |
 | `landisc` | 按链路应答 DNS-SD、共享按需查询、区分 QU/QM、抑制已知答案并跟踪 A/AAAA 有效期。 |
-| `netaddr` | 跨平台网卡快照分类，代理 TUN、蜂窝运营商 CGNAT、`198.18.0.0/15` Fake-IP、虚拟机/容器网桥及融合哨兵地址剔除，MagicDNS 与助手 DNS 直接 `A`/`AAAA`/`PTR` 查询，以及防回环陷阱的远端地址清洗。 |
+| `netaddr` | 跨平台网卡分类，过滤代理 TUN、蜂窝 CGNAT、`198.18.0.0/15` Fake-IP 和虚拟网桥，直接向 MagicDNS 与助手 DNS 查询 `A`/`AAAA`/`PTR` 并清洗端点。融合网卡（`EasyTier MyGo`、`etmygo0`）即使换址也会按名称排除。原有哨兵地址和点对点 TUN 过滤仍然生效。 |
 | `endpoints` | 零冲突动态 TCP 端口监听绑定（`ListenDynamicTCP`，优先尝试可选旧端口或已保存端口，被占用时自动回退至操作系统分配空闲端口）、三层候选地址优先级排序（`TierLocalManual` > `TierPeerManual` > `TierAuto`）、当前活跃地址亲和保持与保护窗口并行 RTT 探测（`ProbeParallel`）。 |
 | `dialer` | TCP 与 UDP 拨号，支持组网专用 DNS、Fake-IP 过滤，以及 SOCKS5 `CONNECT` 和中继或流内分帧的 `UDP ASSOCIATE`。 |
 | `arbitrator` | 按 `PublicNetID` 匹配 EasyTier 配置，选择首个满足业务角色要求的在线网络。网络标识或 TCP 入站需求改变时重置 3 秒断连防抖。支持旧版主机名兼容广播，并通过 `ManagerHook` 对接 `bridge.Manager`。 |

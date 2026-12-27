@@ -1,5 +1,10 @@
 # Version history
 
+## 0.3.2 (2026-12-26)
+
+- Exclude Fusion adapters from endpoint discovery when their local addresses change. Prefer the DNS server reported by the App Network Assistant over fixed fallback addresses.
+- Checked Go `1.27.5`, MyGo-Helper `v0.1.2`, `golang.org/x/sys` `v0.51.0` and EasyTier `v2.7.2`, unchanged.
+
 ## 0.3.1 (2026-12-26)
 
 - Rank and merge remote addresses before applying capacity limits. Manual entries take priority and spare slots cover distinct networks, including overlapping addresses. A discarded scoped route can no longer reappear as a direct fallback.

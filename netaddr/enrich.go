@@ -58,7 +58,7 @@ func EnrichEndpointsByLocalPTR(ctx context.Context, eps []Endpoint, extraDNS ...
 					continue
 				}
 				lower := strings.ToLower(strings.TrimSpace(iface.Name))
-				if IsProxyTUNName(lower) || IsLocalVirtualBridgeName(lower) || isCellularInterface(iface, lower) {
+				if isFusionDevice(lower) || IsProxyTUNName(lower) || IsLocalVirtualBridgeName(lower) || isCellularInterface(iface, lower) {
 					continue
 				}
 				mk, _ := knownMeshKindFromName(lower)

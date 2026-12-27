@@ -112,7 +112,7 @@ func ClassifyInterfaces(ifaces []InterfaceSnapshot, port string, mesh MeshProbeR
 			continue
 		}
 		lower := strings.ToLower(strings.TrimSpace(iface.Name))
-		if IsProxyTUNName(lower) || IsLocalVirtualBridgeName(lower) || isCellularInterface(iface, lower) {
+		if isFusionDevice(lower) || IsProxyTUNName(lower) || IsLocalVirtualBridgeName(lower) || isCellularInterface(iface, lower) {
 			continue
 		}
 		for _, ipNet := range iface.Addrs {
@@ -320,6 +320,11 @@ func isMacOSVMBridge(lower string) bool {
 	return true
 }
 
+// isFusionDevice recognizes the desktop dispatcher's local adapters independently of the chosen IP.
+func isFusionDevice(lower string) bool {
+	return lower == "easytier mygo" || lower == "etmygo0"
+}
+
 // knownMeshKindFromName identifies known mesh VPN adapter names.
 func knownMeshKindFromName(lower string) (string, bool) {
 	if strings.Contains(lower, "tailscale") {
@@ -340,6 +345,9 @@ func knownMeshKindFromName(lower string) (string, bool) {
 // point-to-point OS TUN device that should not be treated as a physical LAN NIC.
 func IsOverlayOrTUNInterface(iface InterfaceSnapshot) bool {
 	lower := strings.ToLower(strings.TrimSpace(iface.Name))
+	if isFusionDevice(lower) {
+		return true
+	}
 	if _, ok := knownMeshKindFromName(lower); ok {
 		return true
 	}

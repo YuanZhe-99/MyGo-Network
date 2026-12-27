@@ -149,7 +149,7 @@ func ProbeLocalEndpoints(ctx context.Context, port string, hub *bridge.Status) [
 		view.mesh.Store(&mesh)
 	}
 	var fallback []string
-	if hasFusionTUNInterface(ifaces) {
+	if (hub == nil || hub.DNSAddr == "") && hasFusionTUNInterface(ifaces) {
 		probeMu.RLock()
 		fallback = slices.Clone(fusionDNSServers)
 		probeMu.RUnlock()

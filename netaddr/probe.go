@@ -74,7 +74,7 @@ func probeLocalMeshDomainsWithHub(ctx context.Context, ifaces []InterfaceSnapsho
 			continue
 		}
 		lower := strings.ToLower(strings.TrimSpace(iface.Name))
-		if IsProxyTUNName(lower) || IsLocalVirtualBridgeName(lower) || isCellularInterface(iface, lower) {
+		if isFusionDevice(lower) || IsProxyTUNName(lower) || IsLocalVirtualBridgeName(lower) || isCellularInterface(iface, lower) {
 			continue
 		}
 		mk, hasMeshName := knownMeshKindFromName(lower)
@@ -115,7 +115,7 @@ func probeLocalMeshDomainsWithHub(ctx context.Context, ifaces []InterfaceSnapsho
 			mygoDNSAddrs = appendUniqueString(mygoDNSAddrs, s)
 		}
 	}
-	if hasFusionTUN {
+	if hasFusionTUN && len(mygoDNSAddrs) == 0 {
 		for _, d := range fusionDNS {
 			if s := normalizeDNSServerAddr(d); s != "" {
 				mygoDNSAddrs = appendUniqueString(mygoDNSAddrs, s)
