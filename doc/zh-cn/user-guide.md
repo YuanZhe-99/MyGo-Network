@@ -7,7 +7,7 @@
 在基于 **Go 1.27.5+** 的模块中引入 `MyGo-Network`：
 
 ```sh
-go get github.com/YuanZhe-99/MyGo-Network@v0.3.2
+go get github.com/YuanZhe-99/MyGo-Network@v0.4.0
 ```
 
 根据应用的通信定位选择对应的接入形态：
@@ -58,6 +58,8 @@ func InspectLocalAndRemoteTarget(rawInput string) error {
 > **安全准则**：严禁由 `NodeID` 派生 TLS 证书、`Ed25519` 私钥或会话认证令牌。所有密码学认证私钥必须使用 `crypto/rand` 独立随机生成并持久化。
 
 ## 3. 连接 App 组网助手（`bridge`）
+
+当 `Status.Capabilities` 包含 `wake.scoped` 时，可向 `Client.RegisterServiceSessionForNetwork` 或 `Client.AcquireLeaseForNetwork` 传入所选网络 ID，仅唤醒该网络。服务或传输结束后关闭返回的会话。指定范围被拒绝时应向调用方报告，改用不限定范围的操作重试可能唤醒其他网络。
 
 `bridge.NewDefaultClient()` 会优先使用已注册的平台专属拨号器（Android Binder `Os.socketpair`），随后按序尝试桌面端 Unix 套接字（先连接特权助手的 `bridge.SystemSocketPath()`，再回退当前用户守护进程的 `bridge.UserSocketPath()`）。若本机未安装 EasyTier MyGo 或已关闭 App 组网助手，`client.Status(ctx)` 会立即返回 `bridge.ErrUnavailable`，应用可零延迟继续使用独立组网或直连模式。
 

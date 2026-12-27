@@ -1,5 +1,10 @@
 # Version history
 
+## 0.4.0 (2026-12-27)
+
+- Apps can limit a service registration or activity lease to waking one network. Use `RegisterServiceSessionForNetwork` or `AcquireLeaseForNetwork` when the assistant advertises `wake.scoped`. Unsupported or invalid requests fail without waking other networks. Existing clients retain their previous behavior.
+- Checked Go `1.27.5`, MyGo-Helper `v0.1.2`, `golang.org/x/sys` `v0.51.0` and EasyTier `v2.7.2`, unchanged.
+
 ## 0.3.2 (2026-12-26)
 
 - Exclude Fusion adapters from endpoint discovery when their local addresses change. Prefer the DNS server reported by the App Network Assistant over fixed fallback addresses.

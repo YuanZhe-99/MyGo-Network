@@ -62,10 +62,14 @@ const (
 	OpWatchCapabilities Op = "watch.capabilities"
 	// OpServiceRegister registers a local sibling application's service port and metadata for the connection's lifetime.
 	OpServiceRegister Op = "service.register"
+	// OpServiceRegisterScoped limits passive wake demand to one selected network.
+	OpServiceRegisterScoped Op = "service.register.scoped"
 	// OpServiceUnregister explicitly unregisters a previously registered local service.
 	OpServiceUnregister Op = "service.unregister"
 	// OpLeaseAcquire acquires a standby keep-awake lease for the connection's lifetime.
 	OpLeaseAcquire Op = "lease.acquire"
+	// OpLeaseAcquireScoped keeps only the selected network awake.
+	OpLeaseAcquireScoped Op = "lease.acquire.scoped"
 	// OpLeaseRelease explicitly releases a held standby keep-awake lease.
 	OpLeaseRelease Op = "lease.release"
 	// OpProxySOCKS5 upgrades the connection into a raw SOCKS5 TCP+UDP stream channel.
@@ -234,6 +238,7 @@ type ForwardHeader struct {
 const (
 	CapabilityListenTCP         = "listen.accept.tcp"
 	CapabilityScopedSOCKS5      = "proxy.socks5.scoped"
+	CapabilityScopedWake        = "wake.scoped"
 	CapabilityWatchCapabilities = "watch.capabilities"
 )
 
@@ -270,6 +275,7 @@ func hasCapability(st Status, name string) bool {
 
 // Request is one NDJSON line sent from a bridge client to the hub server.
 type Request struct {
+	WakeNetworkID  string               `json:"wake_network_id,omitempty"`
 	WatchSnapshots bool                 `json:"watch_snapshots,omitempty"`
 	Protocol       string               `json:"protocol"`
 	Version        int                  `json:"version"`
@@ -298,8 +304,8 @@ type Response struct {
 func IsKnownOp(op Op) bool {
 	switch op {
 	case OpStatus, OpPeers, OpResolve, OpWatch, OpWatchCapabilities,
-		OpServiceRegister, OpServiceUnregister,
-		OpLeaseAcquire, OpLeaseRelease,
+		OpServiceRegister, OpServiceRegisterScoped, OpServiceUnregister,
+		OpLeaseAcquire, OpLeaseAcquireScoped, OpLeaseRelease,
 		OpProxySOCKS5, OpListenAccept, OpForward:
 		return true
 	default:

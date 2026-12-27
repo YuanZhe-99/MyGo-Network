@@ -24,6 +24,7 @@ Write clear, natural technical prose aimed at external developers rather than wo
 | OS installation fingerprint | 操作系统安装指纹 |
 | key separation (addressing vs. authentication) | 寻址与认证密钥分离 |
 | App Network Assistant | App 组网助手 |
+| scoped wake | 按网络唤醒 |
 | sibling app / supported MyGo app | 同系列应用 / 支持该功能的 MyGo 应用 |
 | peer-to-peer (P2P) app | 对等（P2P）应用 |
 | client-only app | 纯客户端应用 |

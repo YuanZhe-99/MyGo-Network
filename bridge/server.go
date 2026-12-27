@@ -368,6 +368,31 @@ func (s *Server) dispatchControl(ctx context.Context, caller Caller, connID stri
 		normalizePeerRecords(peers)
 		return Response{OK: true, Peers: peers}
 
+	case OpServiceRegisterScoped, OpLeaseAcquireScoped:
+		h, ok := s.handler.(ScopedWakeHandler)
+		if !ok {
+			return Response{Code: CodeUnsupported, Error: "scoped wake unsupported"}
+		}
+		if !isSafeToken(req.WakeNetworkID, maxFieldLen) {
+			return Response{Code: CodeInvalid, Error: "invalid wake network"}
+		}
+		if req.Op == OpServiceRegisterScoped {
+			if err := ValidateServiceRegistration(req.Service); err != nil {
+				return errorResponse(err)
+			}
+			if err := h.RegisterServiceForNetwork(ctx, caller, connID, *req.Service, req.WakeNetworkID); err != nil {
+				return errorResponse(err)
+			}
+		} else {
+			if err := ValidateLeaseRequest(req.Lease); err != nil {
+				return errorResponse(err)
+			}
+			if err := h.AcquireLeaseForNetwork(ctx, caller, connID, *req.Lease, req.WakeNetworkID); err != nil {
+				return errorResponse(err)
+			}
+		}
+		return Response{OK: true}
+
 	case OpServiceRegister:
 		if err := ValidateServiceRegistration(req.Service); err != nil {
 			return errorResponse(err)
@@ -409,6 +434,13 @@ func (s *Server) dispatchControl(ctx context.Context, caller Caller, connID stri
 	}
 }
 
+// ScopedWakeHandler accepts standby demand for a single network. Hosts must
+// validate the network against current profiles and enforce the usual caller checks.
+type ScopedWakeHandler interface {
+	RegisterServiceForNetwork(context.Context, Caller, string, ServiceRegistration, string) error
+	AcquireLeaseForNetwork(context.Context, Caller, string, LeaseRequest, string) error
+}
+
 // CapabilityWatcher optionally supplies initial status and routing changes without peer scans.
 type CapabilityWatcher interface {
 	WatchCapabilities(context.Context, Caller, func(Status) error) error
@@ -418,6 +450,9 @@ type CapabilityWatcher interface {
 func (s *Server) advertiseCapabilities(st *Status) {
 	if _, ok := s.handler.(CapabilityWatcher); ok && !hasCapability(*st, CapabilityWatchCapabilities) {
 		st.Capabilities = append(st.Capabilities[:len(st.Capabilities):len(st.Capabilities)], CapabilityWatchCapabilities)
+	}
+	if _, ok := s.handler.(ScopedWakeHandler); ok && !hasCapability(*st, CapabilityScopedWake) {
+		st.Capabilities = append(st.Capabilities[:len(st.Capabilities):len(st.Capabilities)], CapabilityScopedWake)
 	}
 }
 

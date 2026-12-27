@@ -201,6 +201,20 @@ func (s *Session) Close() error {
 // RegisterServiceSession registers reg on a dedicated persistent connection so
 // the hub automatically removes the service if this process crashes or exits.
 func (c *Client) RegisterServiceSession(ctx context.Context, reg ServiceRegistration) (*Session, error) {
+	return c.registerService(ctx, reg, OpServiceRegister, "")
+}
+
+// RegisterServiceSessionForNetwork limits the service's standby demand to networkID.
+// Older servers reject the distinct operation before registering any service.
+func (c *Client) RegisterServiceSessionForNetwork(ctx context.Context, reg ServiceRegistration, networkID string) (*Session, error) {
+	if !isSafeToken(networkID, maxFieldLen) {
+		return nil, &APIError{Code: CodeInvalid, Message: "invalid wake network"}
+	}
+	return c.registerService(ctx, reg, OpServiceRegisterScoped, networkID)
+}
+
+// registerService opens a session with an explicit registration operation.
+func (c *Client) registerService(ctx context.Context, reg ServiceRegistration, op Op, networkID string) (*Session, error) {
 	if err := ValidateServiceRegistration(&reg); err != nil {
 		return nil, err
 	}
@@ -208,7 +222,7 @@ func (c *Client) RegisterServiceSession(ctx context.Context, reg ServiceRegistra
 	if err != nil {
 		return nil, err
 	}
-	resp, err := sendAndReadOne(ctx, conn, Request{Op: OpServiceRegister, Service: &reg})
+	resp, err := sendAndReadOne(ctx, conn, Request{Op: op, Service: &reg, WakeNetworkID: networkID})
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -225,6 +239,20 @@ func (c *Client) RegisterServiceSession(ctx context.Context, reg ServiceRegistra
 // AcquireLease acquires an inbound standby keep-awake lease on a dedicated
 // persistent connection so the hub automatically releases the lease on EOF/crash.
 func (c *Client) AcquireLease(ctx context.Context, req LeaseRequest) (*Session, error) {
+	return c.acquireLease(ctx, req, OpLeaseAcquire, "")
+}
+
+// AcquireLeaseForNetwork holds a lease for networkID until the session closes.
+// Scope errors never cause an unscoped retry.
+func (c *Client) AcquireLeaseForNetwork(ctx context.Context, req LeaseRequest, networkID string) (*Session, error) {
+	if !isSafeToken(networkID, maxFieldLen) {
+		return nil, &APIError{Code: CodeInvalid, Message: "invalid wake network"}
+	}
+	return c.acquireLease(ctx, req, OpLeaseAcquireScoped, networkID)
+}
+
+// acquireLease opens a dedicated connection for the selected lease operation.
+func (c *Client) acquireLease(ctx context.Context, req LeaseRequest, op Op, networkID string) (*Session, error) {
 	if err := ValidateLeaseRequest(&req); err != nil {
 		return nil, err
 	}
@@ -232,7 +260,7 @@ func (c *Client) AcquireLease(ctx context.Context, req LeaseRequest) (*Session, 
 	if err != nil {
 		return nil, err
 	}
-	resp, err := sendAndReadOne(ctx, conn, Request{Op: OpLeaseAcquire, Lease: &req})
+	resp, err := sendAndReadOne(ctx, conn, Request{Op: op, Lease: &req, WakeNetworkID: networkID})
 	if err != nil {
 		_ = conn.Close()
 		return nil, err

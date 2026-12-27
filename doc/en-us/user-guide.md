@@ -7,7 +7,7 @@ This guide walks through installing `MyGo-Network`, choosing the right integrati
 Require `MyGo-Network` in a Go **1.27.5+** module:
 
 ```sh
-go get github.com/YuanZhe-99/MyGo-Network@v0.3.2
+go get github.com/YuanZhe-99/MyGo-Network@v0.4.0
 ```
 
 Choose one of two integration profiles depending on how your application communicates:
@@ -58,6 +58,8 @@ func InspectLocalAndRemoteTarget(rawInput string) error {
 > **Security rule**: Never derive TLS certificates, `Ed25519` keys, or authentication tokens from `NodeID`. Generate and store cryptographic keys independently with `crypto/rand`.
 
 ## 3. Attaching to the App Network Assistant (`bridge`)
+
+When `Status.Capabilities` includes `wake.scoped`, pass the selected network ID to `Client.RegisterServiceSessionForNetwork` or `Client.AcquireLeaseForNetwork` to limit background wake to that network. Keep the returned session open until the service or transfer ends. Surface a rejected scope to the caller. Retrying with an unscoped operation can wake unrelated networks.
 
 `bridge.NewDefaultClient()` automatically checks any registered platform dialer first (Android Binder `Os.socketpair`) and then desktop Unix sockets (`bridge.SystemSocketPath()` followed by `bridge.UserSocketPath()`). If EasyTier MyGo is not installed or its App Network Assistant is turned off, `client.Status(ctx)` returns `bridge.ErrUnavailable` immediately so your app continues in standalone/direct mode with zero delay.
 
