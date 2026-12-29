@@ -33,11 +33,18 @@ Write clear, natural technical prose aimed at external developers rather than wo
 | duplicate-network arbitration | 重复组网仲裁 |
 | non-reversible public network ID (`PublicNetID`) | 不可逆公开网络标识（`PublicNetID`） |
 | delegated to hub (`DelegatedToHub`) | 由组网助手托管（`DelegatedToHub`） |
-| standalone mode (`RunStandalone`) | 独立组网模式（`RunStandalone`） |
+| run standalone (`RunStandalone`) | 独立运行（`RunStandalone`） |
+| Independent mode / Fusion mode | 独立模式 / 融合模式 |
+| run mode (No privileges / Follow GUI / Background service) | 运行方式（免授权 / 随界面 / 后台服务） |
+| privileged helper | 特权助手 |
+| same computer | 同一台电脑 |
+| exit node | 出口节点 |
+| peer credentials | 对端凭据 |
+| on-demand standby | 按需待机 |
 | disconnect debounce | 断连防抖 |
 | on-demand core cache (`etcores`) | 按需共享内核缓存（`etcores`） |
 | non-VPN userspace hub mode (`android_userspace`) | 无系统 VPN 用户态协同模式（`android_userspace`） |
-| standby wake lease (`lease.acquire`) | 待机唤醒保活租约（`lease.acquire`） |
+| wake lease (`lease.acquire`) | 唤醒租约（`lease.acquire`） |
 | inbound virtual stream forwarding (`listen.accept`) | 入站虚拟流转发（`listen.accept`） |
 | portless stream-framed UDP (`UDP ASSOCIATE`) | 无端口流内分帧 UDP（`UDP ASSOCIATE`） |
 | proxy TUN exclusion | 代理虚拟网卡剔除 |
@@ -60,6 +67,8 @@ Write clear, natural technical prose aimed at external developers rather than wo
 | LAN mDNS / DNS-SD service discovery (`landisc`) | 局域网 mDNS / DNS-SD 服务发现（`landisc`） |
 | Channel 3 LAN discovery (`ChannelLAN`) | 通道 3 局域网发现（`ChannelLAN`） |
 | mDNS goodbye packet (`TTL=0`) | mDNS 离线告别报文（`TTL=0`） |
+| annotated tag | 附注标签 |
+| Function Explanation Layer | 函数说明层 |
 
 ## 6. Review checklist
 

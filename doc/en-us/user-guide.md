@@ -59,13 +59,38 @@ func InspectLocalAndRemoteTarget(rawInput string) error {
 
 ## 3. Attaching to the App Network Assistant (`bridge`)
 
-When `Status.Capabilities` includes `wake.scoped`, pass the selected network ID to `Client.RegisterServiceSessionForNetwork` or `Client.AcquireLeaseForNetwork` to limit background wake to that network. Keep the returned session open until the service or transfer ends. Surface a rejected scope to the caller. Retrying with an unscoped operation can wake unrelated networks.
-
 `bridge.NewDefaultClient()` automatically checks any registered platform dialer first (Android Binder `Os.socketpair`) and then desktop Unix sockets (`bridge.SystemSocketPath()` followed by `bridge.UserSocketPath()`). If EasyTier MyGo is not installed or its App Network Assistant is turned off, `client.Status(ctx)` returns `bridge.ErrUnavailable` immediately so your app continues in standalone/direct mode with zero delay.
 
 - **Lifecycle**. Initialize `bridge.ManagerConfig.InitialForeground` from visibility and call `SetForeground` on changes. `BackgroundSuspend` closes managed connections after 15 seconds of background inactivity by default. `BackgroundPassiveInbound` keeps a configured service and drops the topology watch. It can watch capabilities and accept negotiated TCP streams. Release each `AcquireActivity` reference when its session ends.
+- **Scoped wake**: When `Status.Capabilities` includes `bridge.CapabilityScopedWake` (`wake.scoped`), pass the selected network ID to `Client.RegisterServiceSessionForNetwork` or `Client.AcquireLeaseForNetwork` so standby demand wakes only that network. Keep the returned session open until the service or transfer ends. Surface a rejected scope to the caller: retrying with an unscoped operation can wake unrelated networks. Clients that never request a scope keep the unscoped behavior.
 - **Dynamic ports & unified 3-channel discovery (`endpoints.ListenDynamicTCP`, `landisc`, `peerdisc`)**: Bind a conflict-free OS-allocated TCP port via `endpoints.ListenDynamicTCP(host, preferredPort)`, encode it into compact 32-byte standalone EasyTier hostnames via `peerdisc.FormatMeshHostname(service, nodeIDHex, port)`, enable zero-custom-port Channel 3 LAN mDNS (`_mygo._tcp.local.`) via `peerdisc.Config{EnableLAN: true}` and `Engine.SetLocalAdvertisement` (auto-tearing down its `:5353` socket with a `TTL=0` goodbye on `SetSuspended(true)`), and use `peerdisc.Engine` (`BuildSnapshot`, `Refresh`, `ResolveNodeID`) for deduplicated per-network device lists (including `"lan"`) and parallel `<450ms` on-demand resolution.
 - **Low-level sessions**: Direct `client.Status`, `client.Watch`, `client.Resolve`, `client.RegisterServiceSession`, and `client.AcquireLease` remain available when custom orchestration is required; closing any `*bridge.Session` or exiting releases resources automatically on socket EOF.
+
+Register a service for a single network only when the assistant advertises scoped wake:
+
+```go
+package guide
+
+import (
+	"context"
+	"errors"
+	"slices"
+
+	"github.com/YuanZhe-99/MyGo-Network/bridge"
+)
+
+func RegisterForNetwork(ctx context.Context, client *bridge.Client, reg bridge.ServiceRegistration, networkID string) (*bridge.Session, error) {
+	st, err := client.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(st.Capabilities, bridge.CapabilityScopedWake) {
+		return nil, errors.New("assistant does not support scoped wake")
+	}
+	// Keep the session open while the service runs; never retry unscoped after a rejection.
+	return client.RegisterServiceSessionForNetwork(ctx, reg, networkID)
+}
+```
 
 ## 4. Deduplicating Standalone EasyTier Networks (`arbitrator` and `etcores`)
 
@@ -76,11 +101,9 @@ If your P2P application lets users configure an in-app `no_tun` EasyTier network
 3. Follow the per-network decision. Set `NetworkConfig.RequireInboundTCP` for a server that needs inbound TCP. With `CapabilitiesKnown`, only a connected match advertising `InboundTCP` can satisfy that requirement. Stop the standalone engine on `DelegatedToHub` and run it on `RunStandalone`. Respect the disconnect debounce (default 3 seconds).
 4. On desktop, resolve `etcores.PinnedAsset(runtime.GOOS, runtime.GOARCH)` and call `etcores.EnsureInstalled` **only** when at least one network needs `RunStandalone`. Verified binaries unpack atomically into `etcores.SharedDir()` so all MyGo apps on the user account share one cached `easytier-core` + `easytier-cli` pair.
 
-Use `netaddr.DetectLocalEndpoints` for passive reads. For a user-requested diagnostic see [Lifecycle and path ownership](app-integration.md#lifecycle-and-path-ownership).
-
 ## 5. Sanitizing Endpoints, 3-Tier Probing, and Overlay Dialing (`netaddr`, `endpoints`, `dialer`)
 
-Pass manual overrides and discovered names unchanged to the dialer for both TCP and UDP. Direct overlay names use only the assistant DNS or the corresponding MagicDNS resolver. Never retry them through system DNS. For proxied names, let SOCKS5 resolve the destination and reuse the address from `DialUDP` in `WriteTo`. This example assumes one unambiguous network. See [Lifecycle and path ownership](app-integration.md#lifecycle-and-path-ownership) for scoped proxies.
+Use `netaddr.DetectLocalEndpoints` for passive reads of local endpoints; user-requested diagnostics are covered in [Lifecycle and path ownership](app-integration.md#7-lifecycle-and-path-ownership). Pass manual overrides and discovered names unchanged to the dialer for both TCP and UDP. Direct overlay names use only the assistant DNS or the corresponding MagicDNS resolver. Never retry them through system DNS. For proxied names, let SOCKS5 resolve the destination and reuse the address from `DialUDP` in `WriteTo`. This example assumes one unambiguous network. See [Lifecycle and path ownership](app-integration.md#7-lifecycle-and-path-ownership) for network-scoped proxies.
 
 ```go
 package guide

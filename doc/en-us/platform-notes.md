@@ -13,10 +13,9 @@
 
 ## Windows
 
-`netaddr.LookupSystemIP` permits three concurrent system lookups. Canceling a waiter or invalidating cached answers leaves each occupied slot reserved until its underlying call returns. The Windows regression uses kernel events to hold native threads, measures thread CPU time, and then checks recovery with a system lookup of `localhost`. It does not change DNS configuration or measure an external server's response time.
-
 - **Unified User & Service `NodeID`**: `nodeid.LocalNodeID` reads `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` with `KEY_WOW64_64KEY` and combines it with the 32-bit hexadecimal volume serial number of the Windows boot volume (`GetSystemWindowsDirectoryW` → `GetVolumeInformationW`). Both unprivileged desktop applications and `LocalSystem` services compute the exact same `NodeID`, while cloned disk images formatted onto a new system volume receive distinct IDs.
 - **Local IPC security**: `bridge.SystemSocketPath` (`%ProgramData%\EasyTier MyGo\run\bridge.sock`) and `bridge.UserSocketPath` (`%LOCALAPPDATA%\EasyTier MyGo\run\bridge.sock`) use `AF_UNIX` sockets secured via `MyGo-Helper/localipc`. Helper listeners allow non-sandboxed Medium-or-higher integrity local tokens (`DefaultHelperPermissions`) while rejecting Low/Untrusted integrity, Restricted, and AppContainer tokens.
+- **Bounded system DNS lookups**: `netaddr.LookupSystemIP` permits three concurrent system lookups. Canceling a waiter or invalidating cached answers leaves each occupied slot reserved until its underlying call returns. The Windows regression test holds native threads with kernel events, measures thread CPU time, and then confirms recovery with a system lookup of `localhost`; it changes no DNS configuration and does not measure external server latency.
 - **Atomic core caching**: `etcores` extracts official `.zip` archives into a temporary directory under `%LOCALAPPDATA%\MyGo\cores`, verifies SHA-256 digests and required executables (`easytier-core.exe`, `easytier-cli.exe`), and commits the version folder atomically.
 
 ## macOS
@@ -38,10 +37,11 @@
 
 ## Verification coverage
 
-GitHub Actions CI (`.github/workflows/ci.yml`) runs on main pushes, pull requests and version tags across `ubuntu-latest`, `macos-latest`, and `windows-latest`:
-- `gofmt -l .`, `go mod tidy -diff`, `go vet ./...`, and `go run ./tools/checkdocs`.
-- Full unit test suites with `-race` enabled across Linux, macOS, and Windows, plus `CGO_ENABLED=0 go test ./...`.
-- Cross-compilation `go vet` checks for `GOOS=android GOARCH=arm64` (`CGO_ENABLED=0`) and zero-GUI dependency graph verification (`go list -deps ./...` rejecting `egoist/mygo` and `MyGo-UI`).
+- **Native desktop matrix (`.github/workflows/ci.yml`, `Test` job)**: Runs on `ubuntu-latest`, `windows-latest`, and `macos-latest` with `GOWORK=off`: `gofmt -l .`, `go mod tidy -diff`, `go mod verify`, `go vet ./...`, the full unit test suite with and without `-race`, `CGO_ENABLED=0` tests, `go run ./tools/checkdocs`, and `go list -deps ./...` filtering that rejects `github.com/egoist/mygo`, `github.com/YuanZhe-99/MyGo-UI`, and GUI toolkits.
+- **Android Binder instrumentation (`android-instrumentation` job)**: Boots an API 35 `google_apis` x86_64 emulator on `ubuntu-24.04` while Gradle builds the debug and test APKs from the production Kotlin templates, runs `dev.mygo.BridgeRegressionTest`, and requires every declared `@Test` to pass without skips, failures, or errors.
+- **Documentation-only changes**: The `Changes` job runs `go run ./tools/checkdocs` and omits the platform jobs; the `Result` job verifies the classified outcome.
+- **Native macOS vs. Linux-hosted Darwin checks (`.github/workflows/macos-under-linux.yml`)**: Native `macos-latest` CI exercises live Darwin interfaces. The auxiliary Linux workflow cross-compiles every package for `GOOS=darwin` (`arm64`, `amd64`) with `CGO_ENABLED=0`, links `./netaddr` test binaries, and verifies their Mach-O architectures with the highest published stable `owngoal-dev/xcodebuild-linux-action-arm64` release (excluding drafts, previews, and toolchain tags). Hosted runs use no Apple SDK, guest, or signing keys; an optional guest smoke test (`TestClassifyInterfacesFiltering`) runs only on an authorized disposable Linux ARM64 lab worker. See [development.md](development.md) for details.
+- **Local cross-compilation gate**: `GOOS=android GOARCH=arm64`, `GOOS=linux GOARCH=amd64`, and `GOOS=darwin GOARCH=arm64` `go vet ./...` with `CGO_ENABLED=0` are part of the documented local verification gate.
 
 ## Known limitations
 

@@ -17,7 +17,7 @@
 |---|---|
 | `nodeid` | 基于操作系统安装指纹的确定性 64 位 `4x4` `NodeID` 派生、文本格式化与解析、Android 提供方注册钩子，以及单输入框 `ParseTarget` 目标分类（`KindNodeID`、`KindLegacyKyokaiID`、`KindAddress`）。 |
 | `netkey` | 带域分隔符的网络成员密钥派生（`mygo-same-net`：覆盖 EasyTier `(name, secret)` 与 Tailscale `tailnet`）及不可逆公开摘要 `PublicID()`（`mygo-netkey-pub\x00`）。 |
-| `bridge` | 版本化按行 JSON 协议（`mygo-netbridge/v1`，含对端 `Hostname`/`Platform` 与按需 `ResolveQuery.Refresh`）、基于 `MyGo-Helper/localipc` 对端凭据鉴权的 `AF_UNIX` 服务端、面向 Android `Os.socketpair` 描述符的 `ServeConn` 入口、角色感知零轮询 `Manager`（`BackgroundSuspend` 与 `BackgroundPassiveInbound`）、引用计数活动唤醒租约，以及流劫持 SOCKS5 与入站虚拟流转发。 |
+| `bridge` | 版本化按行 JSON 协议（`mygo-netbridge/v1`，含对端 `Hostname`/`Platform` 与按需 `ResolveQuery.Refresh`）、基于 `MyGo-Helper/localipc` 对端凭据鉴权的 `AF_UNIX` 服务端、面向 Android `Os.socketpair` 描述符的 `ServeConn` 入口、角色感知零轮询 `Manager`（`BackgroundSuspend` 与 `BackgroundPassiveInbound`）、引用计数活动唤醒租约、按网络唤醒（`wake.scoped`，配合 `service.register.scoped` 与 `lease.acquire.scoped`）、限定网络范围的 SOCKS5 回执确认，以及流劫持 SOCKS5 与入站虚拟流转发。 |
 | `peerdisc` | 统一通道 1（App 组网助手）、通道 2（应用内置 `no_tun` EasyTier）与通道 3（`landisc` 局域网 mDNS）的 `NodeID` 节点发现、紧凑 32 字节动态端口网格主机名编解码（`FormatMeshHostname` `<svc>-<16hex>-<4hexport>` 及旧格式兼容）、按网络聚合的 `ByNetwork` 列表（含 `"lan"`），以及零后台定时器的按需缓存探测与解析。 |
 | `landisc` | 按链路应答 DNS-SD、共享按需查询、区分 QU/QM、抑制已知答案并跟踪 A/AAAA 有效期。 |
 | `netaddr` | 跨平台网卡分类，过滤代理 TUN、蜂窝 CGNAT、`198.18.0.0/15` Fake-IP 和虚拟网桥，直接向 MagicDNS 与助手 DNS 查询 `A`/`AAAA`/`PTR` 并清洗端点。融合网卡（`EasyTier MyGo`、`etmygo0`）即使换址也会按名称排除。原有哨兵地址和点对点 TUN 过滤仍然生效。 |
@@ -59,6 +59,6 @@
 
 ## 跨模块基本准则
 
-- **连接绑定的自动资源回收**：`bridge` 中的每一条 `service.register` 服务记录、`lease.acquire` 待机唤醒租约及 `listen.accept` 入站等待队列均严格归属于底层 `net.Conn` 连接，一旦收到套接字 `EOF` 或 Binder `linkToDeath` 即自动清理。
+- **连接绑定的自动资源回收**：`bridge` 中的每一条 `service.register` 服务记录、`lease.acquire` 唤醒租约及 `listen.accept` 入站等待队列均严格归属于底层 `net.Conn` 连接，一旦收到套接字 `EOF` 或 Binder `linkToDeath` 即自动清理。
 - **严格有界的协议与归档输入**：NDJSON 请求帧大小、单连接服务与元数据条目数、SOCKS5 UDP 分帧（`64 KiB`）以及 `etcores` 压缩包下载体积（上限 `200 MiB`，严格拒绝符号链接与路径穿越）均设有固定上限。
 - **Android 仅信任当前有效全量签名**：`CertAllowlist` 仅核验当前生效的 `apkContentsSigners`（绝不采信已轮换淘汰的 `signingCertificateHistory`），且要求多签名 APK 的所有当前签名全部命中白名单后才放行 `MyGoIdentityProvider` 或 `BridgeService` 访问。

@@ -59,13 +59,38 @@ func InspectLocalAndRemoteTarget(rawInput string) error {
 
 ## 3. 连接 App 组网助手（`bridge`）
 
-当 `Status.Capabilities` 包含 `wake.scoped` 时，可向 `Client.RegisterServiceSessionForNetwork` 或 `Client.AcquireLeaseForNetwork` 传入所选网络 ID，仅唤醒该网络。服务或传输结束后关闭返回的会话。指定范围被拒绝时应向调用方报告，改用不限定范围的操作重试可能唤醒其他网络。
-
 `bridge.NewDefaultClient()` 会优先使用已注册的平台专属拨号器（Android Binder `Os.socketpair`），随后按序尝试桌面端 Unix 套接字（先连接特权助手的 `bridge.SystemSocketPath()`，再回退当前用户守护进程的 `bridge.UserSocketPath()`）。若本机未安装 EasyTier MyGo 或已关闭 App 组网助手，`client.Status(ctx)` 会立即返回 `bridge.ErrUnavailable`，应用可零延迟继续使用独立组网或直连模式。
 
 - **生命周期**。按界面可见性设置 `bridge.ManagerConfig.InitialForeground`，变化时调用 `SetForeground`。`BackgroundSuspend` 默认在后台空闲 15 秒后关闭托管连接。`BackgroundPassiveInbound` 保留已配置的服务并关闭拓扑订阅，可订阅能力变化并按协商结果接收 TCP 流。每次会话结束时释放对应的 `AcquireActivity` 引用。
+- **按网络唤醒**：当 `Status.Capabilities` 包含 `bridge.CapabilityScopedWake`（`wake.scoped`）时，向 `Client.RegisterServiceSessionForNetwork` 或 `Client.AcquireLeaseForNetwork` 传入所选网络 ID，使待机唤醒需求只唤醒该网络。服务或传输结束前保持返回的会话打开。指定范围被拒绝时应向调用方报告：改用不限定范围的操作重试可能唤醒无关网络。从不请求范围的客户端保持原有的不限定范围行为。
 - **动态端口与统一三通道节点发现（`endpoints.ListenDynamicTCP`、`landisc`、`peerdisc`）**：使用 `endpoints.ListenDynamicTCP(host, preferredPort)` 分配无冲突操作系统 TCP 端口，通过 `peerdisc.FormatMeshHostname(service, nodeIDHex, port)` 编码进 32 字节通道 2 网格主机名，经由 `peerdisc.Config{EnableLAN: true}` 与 `Engine.SetLocalAdvertisement` 开启零自定义端口的通道 3 局域网 mDNS（`_mygo._tcp.local.`，`SetSuspended(true)` 时发送 `TTL=0` 离线告别报文并自动销毁 `:5353` 套接字），并借助 `peerdisc.Engine`（`BuildSnapshot`、`Refresh`、`ResolveNodeID`）获得按网络分组的去重节点列表（含 `"lan"`）与并行 `<450ms` 按需解析。
 - **底层会话原语**：需要自定义编排时仍可直接调用 `client.Status`、`client.Watch`、`client.Resolve`、`client.RegisterServiceSession` 与 `client.AcquireLease`；关闭返回的 `*bridge.Session` 或进程退出时均会在套接字 EOF 自动回收资源。
+
+仅在助手声明支持按网络唤醒时，才为单个网络注册服务：
+
+```go
+package guide
+
+import (
+	"context"
+	"errors"
+	"slices"
+
+	"github.com/YuanZhe-99/MyGo-Network/bridge"
+)
+
+func RegisterForNetwork(ctx context.Context, client *bridge.Client, reg bridge.ServiceRegistration, networkID string) (*bridge.Session, error) {
+	st, err := client.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(st.Capabilities, bridge.CapabilityScopedWake) {
+		return nil, errors.New("assistant does not support scoped wake")
+	}
+	// Keep the session open while the service runs; never retry unscoped after a rejection.
+	return client.RegisterServiceSessionForNetwork(ctx, reg, networkID)
+}
+```
 
 ## 4. 自建 EasyTier 去重仲裁与按需内核缓存（`arbitrator` 与 `etcores`）
 
@@ -76,11 +101,9 @@ func InspectLocalAndRemoteTarget(rawInput string) error {
 3. 逐网执行仲裁结果。必须接收入站 TCP 的服务端设置 `NetworkConfig.RequireInboundTCP`。`CapabilitiesKnown` 为真时，只有已连接且声明 `InboundTCP` 的匹配网络满足该要求。收到 `DelegatedToHub` 时停止独立引擎，收到 `RunStandalone` 时运行，并遵循断连防抖（默认 3 秒）。
 4. 桌面端**仅**在至少有一个网络需要 `RunStandalone` 时，才调用 `etcores.PinnedAsset(runtime.GOOS, runtime.GOARCH)` 与 `etcores.EnsureInstalled`。通过 SHA-256 校验的 `easytier-core` 与 `easytier-cli` 会原子解包至 `etcores.SharedDir()`，使同一用户账户下的所有 MyGo 应用共享同一份官方内核缓存。
 
-日常读取使用 `netaddr.DetectLocalEndpoints`。用户主动诊断请参阅[生命周期与路径归属](app-integration.md#生命周期与路径归属)。
-
 ## 5. 网卡地址净化、三层并行竞速与覆盖网拨号（`netaddr`、`endpoints`、`dialer`）
 
-TCP 和 UDP 拨号时，将手填或自动发现的域名原样交给拨号器。直连组网域名只使用助手 DNS 或对应的 MagicDNS，禁止回退到系统 DNS。走代理时由 SOCKS5 解析目标，调用 `WriteTo` 时直接使用 `DialUDP` 返回的地址。下例假定网络唯一且归属明确。逐网代理详见[生命周期与路径归属](app-integration.md#生命周期与路径归属)。
+日常被动读取本机端点使用 `netaddr.DetectLocalEndpoints`，用户主动发起的诊断详见[生命周期与路径归属](app-integration.md#7-生命周期与路径归属)。TCP 和 UDP 拨号时，将手填或自动发现的域名原样交给拨号器。直连组网域名只使用助手 DNS 或对应的 MagicDNS，禁止回退到系统 DNS。走代理时由 SOCKS5 解析目标，调用 `WriteTo` 时直接使用 `DialUDP` 返回的地址。下例假定网络唯一且归属明确。限定网络范围的代理详见[生命周期与路径归属](app-integration.md#7-生命周期与路径归属)。
 
 ```go
 package guide

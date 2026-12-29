@@ -262,24 +262,40 @@ func DialBestPeerEndpoint(
 | **本机可达与对外公布地址** | 以只读标签展示经 `netaddr` 剔除代理 TUN 后的有效局域网、`.local`、`.ts.net`、`.et.net` 与 `.mygo.internal` 地址，并提供可选的**对外公布地址（第二层 Tier 2）**输入框供配置公网 DDNS / 端口映射。 |
 | **对端三层地址详情** | 按已配对设备分别展示第一层（本机手动覆盖）、第二层（对端公布地址）与第三层（组网助手 / 自建组网 / 局域网自动发现）候选端点、实时 RTT 延迟及当前生效标记。 |
 
-## 生命周期与路径归属
+## 7. 生命周期与路径归属
+
+### 7.1 被动快照与按需发现
 
 `ReadLocalEndpoints` 单独返回枚举错误。成功取得的空快照会撤回旧集合。暂时失败时可保留上次观察结果，但已退役的网络和监听器除外。`peerdisc.Snapshot` 只在 `ValidUntil` 之前有效，到期后按需重建被动视图。
 
+禁用助手时设置 `Input.DisableBridge`，只读时用 `PassiveOnly`。定向解析仅在 `AllowProbeSweep` 开启时探测未知身份设备。空上下文不能发起主动发现。更换网络或服务时清除引擎缓存，空闲时用 `SetSuspended` 取消旧工作。仅覆盖网变化时使用 `Engine.InvalidateOverlay` 保留独立的局域网租期，物理链路改变时使用 `Engine.InvalidateCache`。
+
+### 7.2 限定网络范围的代理、对端路径与回环投递
+
 将所选本地网络的 `NetworkStatus.ID`、当前状态和对端路径传给 `bridge.ProxyScope`。范围非空时必须调用 `OpenSOCKS5ForNetwork`，确认回显的网络 ID 完全一致后才能发送目标。逐网检查 `ScopedSOCKS5`。仅在调用成功且范围为空时允许使用旧版 `OpenSOCKS5`。范围判定出错、回显缺失或不匹配时拒绝该路径，禁止改用无范围代理或直连。路由变化时调用 `Dialer.InvalidateStatus`，并重新创建保存了旧解析器或代理入口的配置。
 
-通过 `DiscoveredEndpoint.Meta` 读取特定地址和端口的注册信息。同一设备可运行同名服务的多个实例，认证时应保持网络、地址、端口和身份依据的对应关系。显式诊断时，`etcores.AcquireCachedCLI` 校验本地 CLI 摘要并持有租约直至释放。它会跳过缺少 CLI 摘要的旧清单，且不会下载核心。外部 EasyTier CLI 缺失、执行失败或输出不可用时，诊断可尝试已校验的缓存副本。每次尝试最多 550 毫秒，且受调用方总期限约束。失败结果缓存 30 秒，网络失效时提前清除。
+用 `SplitPeerPaths` 保留 `PeerRecord.Paths` 各路径自己的服务。禁止跨路径借用端口或按位置拼接旧版数组。完整空快照撤回全部对端，重连后修订号重新计数。通过 `DiscoveredEndpoint.Meta` 读取特定地址和端口所附带的注册信息：同一设备可运行同名服务的多个实例，因此认证全程应保持网络、地址、端口和身份依据的对应关系。
 
-每个应用身份使用一个 `orchestrator.Manager`。调用 `Apply` 时提交严格递增版本的完整快照，仅有效配置变化时调整 `Intent.Config`。向原生层原样传递仲裁结果，包括断线防抖期间的暂停决策。需要入站服务时设置 `NetworkConfig.RequireInboundTCP`，避免委托给仅支持出站的连接。`UpdatePaths` 独立更新 DNS 与路由版本，无需重启实例。
-
-使用 `ListenStoredTCP` 持有真实监听器，在就绪后保存端口，成功后才注册。结果包含套接字时使用 `ProbeParallelWithPolicy` 并提供 `Discard`。默认最多并行两次尝试，每批最多 32 个候选。建连失败后传入失败端点，调用一次 `ResolveAfterFailure`。发现之后仍需业务认证。`Verified` 代表服务探针成功，`Evidence` 区分线索、网络证明、服务探测与业务认证。
-
-用 `SplitPeerPaths` 保留 `PeerRecord.Paths` 各路径自己的服务。禁止跨路径借用端口或按位置拼接旧版数组。完整空快照撤回全部对端，重连后修订号重新计数。设置 `RequireInboundTCP` 时，已连接且 `CapabilitiesKnown` 为真的网络必须在仲裁视图中具有 `InboundTCP` 能力。能力未知时，也可通过调用方已获路由或 `SupportsInboundTCP` 判定入站支持。
+设置 `RequireInboundTCP` 时，已连接且 `CapabilitiesKnown` 为真的网络必须在仲裁视图中具有 `InboundTCP` 能力。能力未知时，也可通过调用方已获路由或 `SupportsInboundTCP` 判定入站支持。
 
 对于能接收 IPv4 回环流量的监听器，先核对 `ManagerSnapshot.RegisteredServicePort` 是否等于当前非零监听端口，再将原始状态和当前监听端口传给 `bridge.WithLoopbackTCP`。只有在线、提供逐网代理且 `loopback_tcp_ports` 精确包含该端口的网络才符合条件。监听器或网络变化后须丢弃派生视图。系统路由、虚拟接收能力和原始快照均保持不变。
 
+### 7.3 独立实例、监听器与探测
+
+每个应用身份使用一个 `orchestrator.Manager`。调用 `Apply` 时提交严格递增版本的完整快照，仅有效配置变化时调整 `Intent.Config`。向原生层原样传递仲裁结果，包括断连防抖期间的暂停决策。需要入站服务时设置 `NetworkConfig.RequireInboundTCP`，避免委托给仅支持出站的连接。`UpdatePaths` 独立更新 DNS 与路由版本，无需重启实例。
+
+使用 `ListenStoredTCP` 持有真实监听器，在就绪后保存端口，成功后才注册。结果持有套接字时使用 `ProbeParallelWithPolicy` 并提供 `Discard`。默认最多并行两次尝试，每批最多 32 个候选。建连失败后传入失败端点，调用一次 `ResolveAfterFailure`。发现之后仍需业务认证：`Verified` 代表服务探针成功，`Evidence` 区分线索、网络证明、服务探测与业务认证。
+
+### 7.4 内核租约与诊断
+
+`AcquireInstalled` 持有跨进程租约，核心与 CLI 退出后再释放。缓存按标签、平台和内容分代存放，租约持有期间调用 `Remove` 会返回 `ErrInUse`。
+
+显式诊断时，`etcores.AcquireCachedCLI` 校验本地 CLI 摘要并持有租约直至释放。它会跳过缺少 CLI 摘要的旧清单，且不会下载核心。外部 EasyTier CLI 缺失、执行失败或输出不可用时，诊断可尝试已校验的缓存副本。每次尝试最多 550 毫秒且受调用方总期限约束，失败结果缓存 30 秒，网络失效时提前清除。
+
+### 7.5 管理器关闭
+
 `SetEnabled(false)` 异步清理资源，之后仍可重新启用。永久关闭时，在回调内调用 `RequestClose`，仅由外部所有者调用 `WaitClosed`。后者等待工作协程、通知和一次性 `OnClose` 回调完成，父上下文取消触发的关闭也遵循此约定。
 
-禁用助手时设置 `Input.DisableBridge`，只读时用 `PassiveOnly`。定向解析仅在 `AllowProbeSweep` 开启时探测未知身份设备。更换网络或服务时清除引擎缓存，空闲挂起用 `SetSuspended` 取消旧工作。空上下文不能发起主动发现。`AcquireInstalled` 持有跨进程租约，核心与 CLI 退出后再释放。缓存按标签、平台和内容分代存放，使用中移除返回 `ErrInUse`。仅覆盖网变化时，使用 `Engine.InvalidateOverlay` 保留独立的 LAN 租期。物理链路改变时使用 `Engine.InvalidateCache`。
+### 7.6 Android 源码导出
 
-通过 `androidbridge.KotlinSources(namespace, identityOnly)` 离线导出 Android 源码，CI 按固定模块版本逐字节比对。宿主管理 Manifest 注入、包变化通知以及已交付描述符的关闭。自有桥服务的宿主使用 `identityOnly`。发布版对照官方集合核验全部活动签名，调试版还可接受完全一致的签名集合。
+通过 `androidbridge.KotlinSources(namespace, identityOnly)` 离线导出 Android 源码，并在 CI 中按固定模块版本逐字节比对。宿主负责 Manifest 注入、包变化通知以及已交付描述符的关闭。自带桥接服务的宿主使用 `identityOnly`。发布版对照官方集合核验全部当前签名，调试版还可接受完全一致的签名集合。
