@@ -38,7 +38,7 @@
 
 ## Verification coverage
 
-GitHub Actions CI (`.github/workflows/ci.yml`) runs on every push and tag across `ubuntu-latest`, `macos-latest`, and `windows-latest`:
+GitHub Actions CI (`.github/workflows/ci.yml`) runs on main pushes, pull requests and version tags across `ubuntu-latest`, `macos-latest`, and `windows-latest`:
 - `gofmt -l .`, `go mod tidy -diff`, `go vet ./...`, and `go run ./tools/checkdocs`.
 - Full unit test suites with `-race` enabled across Linux, macOS, and Windows, plus `CGO_ENABLED=0 go test ./...`.
 - Cross-compilation `go vet` checks for `GOOS=android GOARCH=arm64` (`CGO_ENABLED=0`) and zero-GUI dependency graph verification (`go list -deps ./...` rejecting `egoist/mygo` and `MyGo-UI`).

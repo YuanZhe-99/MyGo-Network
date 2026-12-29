@@ -38,7 +38,7 @@
 
 ## 自动化测试与验证覆盖
 
-GitHub Actions 持续集成（`.github/workflows/ci.yml`）在每次推送与打标签时均在 `ubuntu-latest`、`macos-latest` 与 `windows-latest` 三端运行：
+GitHub Actions 持续集成（`.github/workflows/ci.yml`）在`main` 代码推送、拉取请求和版本标签验证时在 `ubuntu-latest`、`macos-latest` 与 `windows-latest` 三端运行：
 - `gofmt -l .`、`go mod tidy -diff`、`go vet ./...` 与 `go run ./tools/checkdocs` 双语结构检查；
 - Linux、macOS 与 Windows 全量 `-race` 竞态检测单元测试，以及 `CGO_ENABLED=0 go test ./...` 纯静态测试；
 - `GOOS=android GOARCH=arm64`（`CGO_ENABLED=0`）交叉编译静态检查，以及零 GUI 依赖图校验（拒绝引入 `egoist/mygo` 与 `MyGo-UI`）。
