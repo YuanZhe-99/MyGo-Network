@@ -7,6 +7,8 @@
 
 ## Local verification gate
 
+The bridge test build uses Gradle 9.9.4 on JDK 21, Android Gradle Plugin 9.5.3 with built-in Kotlin, and AndroidX Test Runner 1.7.0. Java bytecode targets 17. The `main` and `androidTest` Kotlin source sets point to the shared production and test directories. Dependabot checks the instrumentation project's Gradle dependencies weekly.
+
 The Android instrumentation project in `androidbridge/instrumentation` uses the production templates directly. Run `gradle connectedDebugAndroidTest` there with an attached device or emulator. CI runs `BridgeRegressionTest` on API 35 and requires a passing result for every declared test. A private debug service in a second process exercises Binder and socketpair descriptor delivery. Controlled callbacks cover deadline and package changes. The Go template checks cover export consistency separately.
 
 Run the full verification suite from the repository root with `GOWORK=off` before committing or tagging:

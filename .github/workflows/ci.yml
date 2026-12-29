@@ -79,15 +79,15 @@ jobs:
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
-          gradle-version: '8.11.1'
+          gradle-version: '9.9.4'
       - name: Prepare Android SDK and emulator
         run: |
           sudo chmod a+rw /dev/kvm
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-          sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;35.0.0' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'emulator' 'system-images;android-35;google_apis;x86_64'
           export ANDROID_AVD_HOME="$RUNNER_TEMP/bridge-avds"
           mkdir -p "$ANDROID_AVD_HOME"
           echo no | avdmanager create avd --force -n bridge --device pixel_6 -p "$ANDROID_AVD_HOME/bridge.avd" -k 'system-images;android-35;google_apis;x86_64'

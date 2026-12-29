@@ -16,3 +16,8 @@ updates:
     groups:
       go-modules:
         patterns: ["*"]
+
+  - package-ecosystem: gradle
+    directory: "/androidbridge/instrumentation"
+    schedule:
+      interval: weekly
